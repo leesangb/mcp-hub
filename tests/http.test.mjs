@@ -11,7 +11,7 @@ import {
   StreamableHTTPClientTransport,
   SSEClientTransport,
 } from '@modelcontextprotocol/client';
-import { discoverCards } from '../broker/cards.mjs';
+
 test(
   'loopback HTTP serves both eras, requires a bearer token, and publishes a discoverable card',
   { timeout: 15000 },
@@ -36,8 +36,8 @@ test(
       }),
     );
     const hub = spawn(
-      process.execPath,
-      [process.env.HUB_TEST_BROKER || 'broker/main.mjs'],
+      resolve(process.env.HUB_TEST_BIN || 'target/debug/mcp-hub'),
+      ['--broker'],
       {
         env: { ...process.env, MCP_HUB_HOME: dir, LOCAL_TOKEN: 'fixture' },
         stdio: ['pipe', 'pipe', 'inherit'],
@@ -46,11 +46,26 @@ test(
     const done = once(hub, 'exit'),
       origin = 'http://127.0.0.1:' + port;
     try {
-      for await (const line of createInterface({ input: hub.stdout }))
-        if (JSON.parse(line).servers?.[0]?.status === 'Connected') break;
+      const updates = createInterface({ input: hub.stdout })[
+        Symbol.asyncIterator
+      ]();
+      while (
+        JSON.parse((await updates.next()).value).servers?.[0]?.status !==
+        'Connected'
+      ) {}
       assert.equal((await fetch(origin + '/mcp')).status, 401);
-      const card = await discoverCards(origin);
-      assert.equal(card.entries[0].entry.url, origin + '/mcp');
+      hub.stdin.write(JSON.stringify({ op: 'discover', url: origin }) + '\n');
+      let discovery;
+      do {
+        discovery = JSON.parse((await updates.next()).value);
+      } while (!discovery.candidates?.length);
+      assert.equal(discovery.candidates[0].name, 'local.mcp-hub/desktop');
+      assert.equal(discovery.candidates[0].target, origin);
+      const catalog = await (
+        await fetch(origin + '/.well-known/ai-catalog.json')
+      ).json();
+      const card = await (await fetch(catalog.entries[0].url)).json();
+      assert.equal(card.remotes[0].url, origin + '/mcp');
       const crossOrigin = await fetch(origin + '/mcp/server-card', {
         headers: { origin: 'https://app.example' },
       });

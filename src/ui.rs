@@ -99,6 +99,10 @@ impl Dashboard {
                                     }
                                     Err(_) => {
                                         if let Ok(msg) = serde_json::from_str::<Value>(&line)
+                                            && let Some(url) = msg["openUrl"].as_str()
+                                        {
+                                            cx.open_url(url);
+                                        } else if let Ok(msg) = serde_json::from_str::<Value>(&line)
                                             && let Some(text) = msg["notice"].as_str()
                                         {
                                             view.notice = text.into();

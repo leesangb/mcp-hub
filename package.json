@@ -1,29 +1,21 @@
 {
-  "name": "mcp-hub-broker",
+  "name": "mcp-hub-interop-tests",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "engines": {
     "node": ">=22"
   },
-  "dependencies": {
-    "@iarna/toml": "^2.2.5",
-    "@modelcontextprotocol/client": "^2.4.0",
-    "@modelcontextprotocol/core": "2.4.0",
-    "@modelcontextprotocol/ext-tasks": "^0.2.3",
-    "@modelcontextprotocol/node": "^2.1.2",
-    "@modelcontextprotocol/server": "^2.4.0",
-    "jsonc-parser": "^3.3.1",
-    "zod": "^4.6.7"
-  },
   "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/conformance": "^0.2.0-alpha.12",
+    "@modelcontextprotocol/core": "2.4.0",
     "@modelcontextprotocol/sdk": "^1.25.1",
-    "esbuild": "^0.25.12"
+    "@modelcontextprotocol/server": "^2.4.0"
   },
   "scripts": {
     "pretest": "cargo build --locked",
     "test": "node --test tests/*.test.mjs",
-    "bundle": "node scripts/bundle.mjs"
+    "bundle": "./scripts/bundle.sh"
   }
 }

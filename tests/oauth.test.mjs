@@ -2,10 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, readdirSync, statSync } from 'node:fs';
+import {
+  mkdtempSync,
+  rmSync,
+  readdirSync,
+  statSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { createHash } from 'node:crypto';
-import childProcess from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
+import { NativeHub } from './native-hub.mjs';
+
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
@@ -19,7 +26,7 @@ test(
   async (t) => {
     const dir = mkdtempSync('/tmp/mcp-hub-oauth-');
     process.env.MCP_HUB_HOME = dir;
-    const { Upstream } = await import('../broker/upstream.mjs');
+
     let origin,
       challenge,
       access = 'initial-token',
@@ -35,7 +42,7 @@ test(
           .end(JSON.stringify(body));
       if (url.pathname.startsWith('/.well-known/oauth-protected-resource')) {
         return json(200, {
-          resource: origin + '/mcp',
+          resource: origin,
           authorization_servers: [origin],
         });
       }
@@ -58,6 +65,7 @@ test(
         let body = '';
         for await (const chunk of req) body += chunk;
         const data = new URLSearchParams(body);
+        assert.equal(data.get('resource'), origin);
         if (data.get('grant_type') === 'refresh_token') {
           assert.equal(data.get('refresh_token'), 'refresh');
           refreshes++;
@@ -112,25 +120,21 @@ test(
     });
     await once(http, 'listening');
     origin = 'http://127.0.0.1:' + http.address().port;
-    t.mock.method(childProcess, 'execFile', (_cmd, [address], done) => {
-      (async () => {
-        const params = new URL(address).searchParams;
-        challenge = params.get('code_challenge');
-        browserVisits++;
-        const callback = new URL(params.get('redirect_uri'));
-        callback.searchParams.set('state', 'wrong');
-        assert.equal((await fetch(callback)).status, 400);
-        callback.searchParams.set('state', params.get('state'));
-        callback.searchParams.set('code', 'test-code');
-        assert.equal((await fetch(callback)).status, 200);
-        done(null);
-      })().catch(done);
-    });
-    syncBuiltinESMExports();
-    const unauthenticated = new Upstream(
+    const open = async (address) => {
+      const params = new URL(address).searchParams;
+      challenge = params.get('code_challenge');
+      browserVisits++;
+      const callback = new URL(params.get('redirect_uri'));
+      callback.searchParams.set('state', 'wrong');
+      assert.equal((await fetch(callback)).status, 400);
+      callback.searchParams.set('state', params.get('state'));
+      callback.searchParams.set('code', 'test-code');
+      assert.equal((await fetch(callback)).status, 200);
+    };
+    const unauthenticated = new NativeHub(
       'remote',
       { url: origin + '/mcp' },
-      () => {},
+      { directory: dir, open },
     );
     await unauthenticated.refresh();
     assert.equal(
@@ -145,7 +149,7 @@ test(
       auth: 'oauth',
       headers: { 'x-workspace': 'private' },
     };
-    let remote = new Upstream('remote', entry, () => {});
+    let remote = new NativeHub('remote', entry, { directory: dir, open });
     try {
       await remote.refresh();
       assert.equal(remote.status, 'Sign in required');
@@ -168,7 +172,11 @@ test(
       await remote.close();
       const [file] = readdirSync(dir + '/oauth');
       assert.equal(statSync(dir + '/oauth/' + file).mode & 0o777, 0o600);
-      remote = new Upstream('remote', entry, () => {});
+      const cachePath = dir + '/oauth/' + file;
+      const cached = JSON.parse(readFileSync(cachePath, 'utf8'));
+      delete cached.tokens.resource;
+      writeFileSync(cachePath, JSON.stringify(cached));
+      remote = new NativeHub('remote', entry, { directory: dir, open });
       access = 'renewed-token';
       await remote.refresh();
       assert.equal(remote.status, 'Connected', remote.failure?.stack);
@@ -176,7 +184,7 @@ test(
       assert.equal(refreshes, 1);
       await remote.close();
       process.env.HUB_TEST_RESOURCE = 'different-resource';
-      remote = new Upstream('remote', entry, () => {});
+      remote = new NativeHub('remote', entry, { directory: dir, open });
       await remote.refresh();
       assert.equal(remote.status, 'Sign in required');
       assert.equal(browserVisits, 1);

@@ -1,3 +1,4 @@
+mod gateway;
 mod ui;
 
 use anyhow::{Context, Result, bail};
@@ -46,12 +47,6 @@ impl Broker {
             .open(dir.join("hub.lock"))?;
         lock.try_lock().context("Another MCP Hub is running")?;
         let exe = env::current_exe()?;
-        let bundled = exe.parent().unwrap().join("../Resources/broker.cjs");
-        let script = if bundled.is_file() {
-            bundled
-        } else {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("broker/main.mjs")
-        };
         let mut paths: Vec<_> =
             env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
         paths.extend([
@@ -61,14 +56,14 @@ impl Broker {
             "/opt/homebrew/bin".into(),
             "/usr/local/bin".into(),
         ]);
-        let mut child = Command::new("node")
-            .arg(script)
+        let mut child = Command::new(exe)
+            .arg("--broker")
             .env("PATH", env::join_paths(paths)?)
             .env("MCP_HUB_HOME", &dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .context("Could not start Node.js. Install Node.js 22 or later")?;
+            .context("Could not start the MCP gateway")?;
         let input = child.stdin.take();
         let output = child.stdout.take().unwrap();
         let (tx, rx) = async_channel::unbounded();
@@ -131,6 +126,11 @@ fn login_item(path: &Path, exe: &Path, enable: bool) -> Result<()> {
 fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
         Some("--stdio") => bridge(),
+        Some("--broker") => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?
+            .block_on(gateway::run(directory())),
         None => {
             ui::run(false);
             Ok(())
@@ -139,7 +139,7 @@ fn main() -> Result<()> {
             ui::run(true);
             Ok(())
         }
-        _ => bail!("Usage: mcp-hub [--stdio | --background]"),
+        _ => bail!("Usage: mcp-hub [--stdio | --background | --broker]"),
     }
 }
 

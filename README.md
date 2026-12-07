@@ -4,7 +4,7 @@ macOS에서 여러 MCP 서버를 에이전트에 한 번 등록해서 사용하�
 
 ## 시작하기
 
-1. Node.js 22 이상이 설치된 Mac에서 `MCP Hub.app`을 사용할 위치로 옮기고 열어. 소스에서 빌드하는 방법은 아래에 있어.
+1. Mac에서 `MCP Hub.app`을 사용할 위치로 옮기고 열어. 소스에서 빌드하는 방법은 아래에 있어.
 2. **Import servers…**에서 Claude Desktop, Claude Code, Cursor, Codex, VS Code, Windsurf, mcporter 설정에 있는 서버를 선택해. 프로젝트 설정은 **Choose file…**로 JSON, JSONC 또는 TOML 파일을 열어. 가져오기는 선택한 서버의 설정을 복사해. 원본에서 이후에 바꾼 값은 별도로 반영해야 해.
 3. **Copy agent config**로 복사한 `hub` 항목을 에이전트의 기존 MCP 설정에 추가해. Codex에서는 아래 TOML 형식을 사용하고 실행 경로를 설치 위치에 맞춰 줘.
 
@@ -77,24 +77,25 @@ args = ["--stdio"]
 
 ## 소스에서 실행
 
-macOS, Rust 1.100 이상, Xcode Command Line Tools, Node.js 22 이상이 필요해. 로컬 빌드는 Metal 셰이더를 실행 시 컴파일해.
+macOS, Rust 1.100 이상, Xcode Command Line Tools이 필요해. 로컬 빌드는 Metal 셰이더를 실행 시 컴파일해.
 
 ```sh
-npm ci
-cargo run
+cargo run --locked
 ```
 
 배포용 앱을 만들려면 다음을 실행해.
 
 ```sh
-npm run bundle
+./scripts/bundle.sh
 open "dist/MCP Hub.app"
 ```
 
-번들에는 GPUI 실행 파일과 MCP SDK를 포함한 브로커가 들어가. Node.js는 Mac에 설치된 런타임을 사용해. 개발 중 다른 설정으로 실행하려면 앱과 `--stdio` 명령 양쪽에 같은 `MCP_HUB_HOME` 디렉터리를 지정해.
+GPUI와 게이트웨이는 같은 Rust 실행 파일에 들어 있어. 앱을 빌드하고 실행하는 데 Node.js가 필요 없어. 직접 등록한 서버의 명령이 `node`나 `npx`면 그 서버를 실행할 때는 Node.js가 필요해. 개발 중 다른 설정으로 실행하려면 앱과 `--stdio` 명령 양쪽에 같은 `MCP_HUB_HOME` 디렉터리를 지정해.
 
 ```sh
 cargo test --locked
+# 공식 JavaScript SDK와의 상호운용 테스트 (개발용 Node.js 22 이상)
+npm ci
 npm test
 ```
 

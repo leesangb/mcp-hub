@@ -24,7 +24,7 @@ function fixture() {
 }
 
 test('legacy SSE forwards configured headers on handshake and tool calls', async (t) => {
-  const { Upstream } = await import('../broker/upstream.mjs');
+  const { NativeHub } = await import('./native-hub.mjs');
   let transport,
     stalled = true;
   const http = createServer(async (req, res) => {
@@ -43,16 +43,12 @@ test('legacy SSE forwards configured headers on handshake and tool calls', async
     }
   }).listen(0, '127.0.0.1');
   await once(http, 'listening');
-  const upstream = new Upstream(
-    'legacy',
-    {
-      url: 'http://127.0.0.1:' + http.address().port + '/sse',
-      type: 'sse',
-      startup_timeout_sec: 0.5,
-      headers: { 'X-Test-Key': 'example' },
-    },
-    () => {},
-  );
+  const upstream = new NativeHub('legacy', {
+    url: 'http://127.0.0.1:' + http.address().port + '/sse',
+    type: 'sse',
+    startup_timeout_sec: 0.5,
+    headers: { 'X-Test-Key': 'example' },
+  });
   try {
     await upstream.refresh();
     assert.equal(upstream.status, 'Unavailable');

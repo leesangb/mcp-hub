@@ -40,8 +40,8 @@ writeFileSync(
   }),
 );
 const broker = spawn(
-  process.execPath,
-  [process.env.HUB_TEST_BROKER ?? 'broker/main.mjs'],
+  resolve(process.env.HUB_TEST_BIN || 'target/debug/mcp-hub'),
+  ['--broker'],
   {
     env: {
       ...process.env,

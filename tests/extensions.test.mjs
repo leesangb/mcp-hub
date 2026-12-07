@@ -33,8 +33,8 @@ test(
     let taskId;
     for (let round = 0; round < 2; round++) {
       const broker = spawn(
-        process.execPath,
-        [process.env.HUB_TEST_BROKER || 'broker/main.mjs'],
+        resolve(process.env.HUB_TEST_BIN || 'target/debug/mcp-hub'),
+        ['--broker'],
         {
           env: { ...process.env, MCP_HUB_HOME: dir },
           stdio: ['pipe', 'pipe', 'inherit'],
@@ -211,8 +211,8 @@ test(
       }),
     );
     const broker = spawn(
-      process.execPath,
-      [process.env.HUB_TEST_BROKER || 'broker/main.mjs'],
+      resolve(process.env.HUB_TEST_BIN || 'target/debug/mcp-hub'),
+      ['--broker'],
       {
         env: { ...process.env, MCP_HUB_HOME: directory },
         stdio: ['pipe', 'pipe', 'inherit'],
@@ -314,8 +314,8 @@ test(
       }),
     );
     const broker = spawn(
-      process.execPath,
-      [process.env.HUB_TEST_BROKER || 'broker/main.mjs'],
+      resolve(process.env.HUB_TEST_BIN || 'target/debug/mcp-hub'),
+      ['--broker'],
       {
         env: { ...process.env, MCP_HUB_HOME: directory },
         stdio: ['pipe', 'pipe', 'inherit'],
@@ -444,6 +444,55 @@ test(
       broker.stdin.end();
       await done;
       rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'two disconnected agents can resume legacy jobs with identical upstream IDs',
+  { timeout: 10000 },
+  async () => {
+    const { NativeHub } = await import('./native-hub.mjs');
+    const hub = new NativeHub('origin', {
+      command: process.execPath,
+      args: [resolve('tests/legacy-task-fixture.mjs')],
+    });
+    hub.clientCapabilities = {
+      elicitation: { form: {} },
+      extensions: { 'io.modelcontextprotocol/tasks': {} },
+    };
+    try {
+      await hub.refresh();
+      const handles = [];
+      for (let index = 0; index < 2; index++) {
+        const job = await hub.call({
+          name: 'origin__job',
+          arguments: { askLater: true },
+        });
+        assert.equal(job.resultType, 'task');
+        handles.push(job.taskId);
+        hub.disconnect();
+      }
+      assert.notEqual(handles[0], handles[1]);
+      for (const [index, taskId] of handles.entries()) {
+        let task;
+        for (let i = 0; i < 60; i++) {
+          task = await hub.request('tasks/get', { taskId });
+          if (task.inputRequests) break;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(task.status, 'input_required');
+        const [key] = Object.keys(task.inputRequests);
+        const name = 'agent-' + index;
+        await hub.request('tasks/update', {
+          taskId,
+          inputResponses: { [key]: { action: 'accept', content: { name } } },
+        });
+        task = await hub.request('tasks/get', { taskId });
+        assert.equal(task.result.content[0].text, name);
+      }
+    } finally {
+      await hub.close();
     }
   },
 );

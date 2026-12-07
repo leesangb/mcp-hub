@@ -1,7 +1,6 @@
 // Drive actual upstream connections. Only the system browser is substituted by
 // a client following the official local referee's authorization redirect.
-import childProcess from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
+import { NativeHub } from './native-hub.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -16,7 +15,7 @@ const loopback = (url) =>
 if (!loopback(endpoint)) throw Error('The referee must run locally');
 const dir = mkdtempSync(join(tmpdir(), 'mcp-hub-referee-'));
 process.env.MCP_HUB_HOME = dir;
-const { Upstream } = await import('../broker/upstream.mjs');
+let open;
 const entry = { url: endpoint };
 const machine = scenario.includes('client-credentials') || !!context.idp_issuer;
 const browser = scenario.startsWith('auth/') && !machine && !context.valid_jwt;
@@ -68,21 +67,17 @@ if (browser) {
     clientMetadataUrl: 'https://conformance-test.local/client-metadata.json',
   });
   await new Promise((resolve) => local.close(resolve));
-  childProcess.execFile = (command, [address], done) => {
-    (async () => {
-      if (command !== '/usr/bin/open' || !loopback(address))
-        throw Error('Unexpected browser destination');
-      const auth = await fetch(address, { redirect: 'manual' });
-      const url = new URL(auth.headers.get('location'), address);
-      if (url.origin + url.pathname !== entry.redirectUri)
-        throw Error('Unexpected authorization callback');
-      const callback = await fetch(url);
-      if (!callback.ok) throw Error('Browser callback failed');
-    })().then(() => done(null), done);
+  open = async (address) => {
+    if (!loopback(address)) throw Error('Unexpected browser destination');
+    const auth = await fetch(address, { redirect: 'manual' });
+    const url = new URL(auth.headers.get('location'), address);
+    if (url.origin + url.pathname !== entry.redirectUri)
+      throw Error('Unexpected authorization callback');
+    const callback = await fetch(url);
+    if (!callback.ok) throw Error('Browser callback failed');
   };
-  syncBuiltinESMExports();
 }
-const upstream = new Upstream('conformance', entry, () => {});
+const upstream = new NativeHub('conformance', entry, { directory: dir, open });
 try {
   if (scenario === 'elicitation-sep1034-client-defaults') {
     upstream.clientCapabilities = {
@@ -91,12 +86,9 @@ try {
     upstream.reverse = async () => ({ action: 'accept', content: {} });
   }
   await upstream.refresh(browser);
-  if (upstream.status !== 'Connected')
-    throw upstream.failure ?? Error(upstream.status);
+  if (upstream.status !== 'Connected') throw Error(upstream.status);
   const call = async (name, args = {}) =>
-    upstream.call({ name, arguments: args }, undefined, {
-      toolDefinition: upstream.tools.find((t) => t.name === name),
-    });
+    upstream.call({ name, arguments: args });
   if (scenario === 'elicitation-sep1034-client-defaults')
     await call('test_client_elicitation_defaults');
   else if (scenario === 'sse-retry') await call('test_reconnection');
@@ -104,9 +96,9 @@ try {
     try {
       await call('test-tool');
     } catch (error) {
-      if (!upstream.oauth?.challenge) throw error;
+      if (!/Sign in required/.test(error.message)) throw error;
       await upstream.refresh(true);
-      if (!upstream.client) throw upstream.failure;
+      if (upstream.status !== 'Connected') throw Error(upstream.status);
       await call('test-tool');
     }
   } else if (scenario === 'sep-2322-client-request-state') {
@@ -125,9 +117,7 @@ try {
       };
       let result;
       try {
-        result = await upstream.call(params, undefined, {
-          allowInputRequired: true,
-        });
+        result = await upstream.call(params);
       } catch (e) {
         if (name === 'test_mrtr_no_result_type') continue;
         throw e;
@@ -139,17 +129,13 @@ try {
             { action: 'accept', content: { confirmed: true } },
           ]),
         );
-        await upstream.call(
-          {
-            ...params,
-            inputResponses,
-            ...(result.requestState !== undefined && {
-              requestState: result.requestState,
-            }),
-          },
-          undefined,
-          { allowInputRequired: true },
-        );
+        await upstream.call({
+          ...params,
+          inputResponses,
+          ...(result.requestState !== undefined && {
+            requestState: result.requestState,
+          }),
+        });
       }
     }
   } else if (scenario === 'json-schema-2020-12-preservation') {
