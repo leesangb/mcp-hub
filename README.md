@@ -1,38 +1,43 @@
 # MCP Hub
 
-Codex, Claude, Cursor 같은 에이전트가 하나의 허브를 통해 MCP 서버를 공유하는 macOS 앱이야. 서버는 허브에 한 번 등록하고, 에이전트에는 허브만 연결해. 어떤 도구를 공개할지는 앱이나 터미널에서 바꿀 수 있어.
+MCP Hub lets Codex, Claude, Cursor, and other agents share MCP servers on your Mac. Register each server once, connect your agents to the hub, and choose which tools they can use.
 
-## 설치와 사용
+## Install and use
 
-Apple Silicon Mac에서 최신 GitHub Release의 앱과 `mh` CLI를 한 줄로 설치해.
+On an Apple Silicon Mac, install the app and the `mh` CLI from the latest GitHub release:
 
 ```sh
 curl -fsSL https://github.com/leesangb/mcp-hub/releases/latest/download/install.sh | /bin/sh
 ```
 
-공개 릴리스가 없는 동안에는 Rust와 Xcode Command Line Tools가 설치된 Mac에서 이 저장소를 받은 뒤 `./scripts/dmg.sh && /bin/sh dist/install.sh dist/MCP-Hub-macOS-arm64.dmg`로 설치할 수 있어. 설치기가 안내하는 대로 `~/.local/bin`을 PATH에 추가해.
+If your shell can't find `mh`, add `~/.local/bin` to your `PATH`. To install from source, install Rust and the Xcode Command Line Tools, then run `./scripts/dmg.sh && /bin/sh dist/install.sh dist/MCP-Hub-macOS-arm64.dmg` from this repository.
 
 ```sh
-mh app      # 데스크톱 앱 열기
-mh tui      # 터미널 화면 열기
-mh status   # 서버 연결 상태와 켜진 도구 수 확인
+mh app      # Open the Mac app
+mh tui      # Open the terminal UI
+mh status   # Show server health and enabled tool counts
 ```
 
-앱의 **서버 가져오기**에서 기존 서버를 선택하고, **하네스 → 허브 설치**에서 사용할 에이전트를 연결해. 앱과 TUI는 같은 브로커를 사용해.
+In the app, open **Import Servers** to bring in existing servers. Under **Harnesses**, choose **Install Hub** for each agent you use. The app and TUI share the same background service.
 
-## 에이전트에 붙여넣을 마이그레이션 프롬프트
+## Migration prompt
+
+Copy this prompt into an agent that can access your local MCP settings.
 
 ```text
-이 Mac에서 쓰는 MCP 서버를 MCP Hub로 옮겨줘.
+Migrate my existing MCP servers to MCP Hub.
 
-1. mh import와 mh list로 기존 서버의 출처와 허브 등록 여부를 확인해.
-   프로젝트에 .mcp.json이 있으면 mh import --file .mcp.json으로 확인하고,
-   프로젝트 전용 서버는 다른 에이전트와 공유해도 되는지 먼저 물어봐.
-2. mh import "<서버 이름>" --file "<원본 설정 경로>"로 각 서버를 복사해.
-   기본 저장 위치는 ~/Library/Application Support/MCP Hub/config.json의 mcpServers야.
-   허브 자체는 제외하고, 같은 이름에 설정이 다르면 --as로 구분해. 인증 값은 출력하지 마.
-3. mh로 브로커를 시작하고 mh status로 서버 응답을 확인해. 에이전트 설정을 백업한 뒤
-   각 에이전트의 형식에 맞게 실제 mh 절대 경로와 인수 ["--stdio"]로 허브를 등록해.
-   기존 허브 등록은 재사용해. 허브를 통해 도구가 보이는 서버만 기존 직접 연결을 제거해.
-4. 옮긴 서버, 연결을 확인하지 못해 원본을 유지한 서버, 백업 위치를 알려줘.
+1. Run mh import to find servers and their source files. Run mh list to see what's
+   already in the hub. If this project has a .mcp.json, inspect it with
+   mh import --file .mcp.json. Ask before sharing project-only servers with other agents.
+2. Copy each server with mh import "<name>" --file "<source path>". The default
+   destination is the mcpServers object in ~/Library/Application Support/MCP Hub/config.json.
+   Skip the hub itself, use --as if the same name refers to different settings,
+   and keep credentials out of your output.
+3. Run mh to start the broker and mh status to check connectivity. Back up each
+   agent's settings before editing. Reuse its hub entry or register the absolute
+   path to mh with args ["--stdio"] in that agent's format. Remove a direct entry
+   only after you can see that server's tools through the hub.
+4. Tell me which servers moved, which still use their original connection, and
+   where you saved the backups.
 ```
