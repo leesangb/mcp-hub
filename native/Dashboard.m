@@ -143,7 +143,7 @@ static NSBox *Group(NSArray<NSView *> *rows) {
 }
 
 @interface HubDesktop : NSObject <NSApplicationDelegate, NSTableViewDelegate, NSTableViewDataSource, NSToolbarDelegate>
-@property BOOL background, login, cliInstalled, updatingSidebar;
+@property BOOL background, login, updatingSidebar;
 @property(copy) NSString *cliPath;
 @property void *context;
 @property HubAction action;
@@ -554,8 +554,7 @@ static NSBox *Group(NSArray<NSView *> *rows) {
     if ([event[@"stopped"] boolValue]) self.snapshot = @{};
     if (event[@"notice"]) self.notice = [event[@"switchUndo"] isKindOfClass:NSDictionary.class] ? nil : event[@"notice"];
     if (event[@"importedAs"]) self.notice = [NSString stringWithFormat:HubText(@"Imported %@ into MCP Hub."),event[@"importedAs"]];
-    if (event[@"cliInstalled"]) {
-        self.cliInstalled = [event[@"cliInstalled"] boolValue];
+    if (event[@"cliPath"]) {
         self.cliPath = [event[@"cliPath"] isKindOfClass:NSString.class] ? event[@"cliPath"] : nil;
         self.notice = [event[@"cliError"] isKindOfClass:NSString.class] ? event[@"cliError"] : nil;
     }
@@ -608,13 +607,14 @@ static NSBox *Group(NSArray<NSView *> *rows) {
     if ([self.page isEqual:@"general"]) {
         self.window.title = HubText(@"General");
         [self section:@"MCP Hub"];
-        NSButton *installCLI = [self button:HubText(self.cliInstalled ? @"CLI installed" : @"Install CLI")
+        NSString *cliPath = self.cliPath.stringByAbbreviatingWithTildeInPath;
+        NSButton *installCLI = [self button:HubText(cliPath.length ? @"CLI installed" : @"Install CLI")
             command:@{@"op":@"installCLI"}];
-        installCLI.enabled = !self.cliInstalled;
-        NSString *cliDetail = self.cliInstalled
+        installCLI.enabled = !cliPath.length;
+        NSString *cliDetail = cliPath.length
             ? HubText(@"~/.local/bin/mh · If your shell cannot find it, add ~/.local/bin to PATH.")
             : HubText(@"Run mh, mh tui or mh app from Terminal.");
-        if (self.cliInstalled && self.cliPath.length && ![self.cliPath.stringByAbbreviatingWithTildeInPath isEqual:@"~/.local/bin/mh"]) cliDetail = self.cliPath.stringByAbbreviatingWithTildeInPath;
+        if (cliPath.length && ![cliPath isEqual:@"~/.local/bin/mh"]) cliDetail = cliPath;
         AddWide(self.detail, Group(@[
             Row(HubText(@"Start at login"), HubText(@"Run the gateway when you sign in to your Mac."),
                 [self control:HubText(@"Start at login") enabled:self.login command:@{@"op":@"login"}]),
@@ -988,7 +988,6 @@ void hub_run(bool background, const char *settings, void *context, HubAction act
         [NSApplication sharedApplication];
         desktop = [HubDesktop new];
         desktop.settings = Decode(settings);
-        desktop.cliInstalled = [desktop.settings[@"cliInstalled"] boolValue];
         desktop.cliPath = [desktop.settings[@"cliPath"] isKindOfClass:NSString.class] ? desktop.settings[@"cliPath"] : nil;
         desktop.login = [desktop.settings[@"login"] boolValue];
         desktop.notice = desktop.settings[@"notice"];

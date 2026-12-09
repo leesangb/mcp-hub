@@ -20,7 +20,6 @@ test(
   { timeout: 20000 },
   async (t) => {
     const dir = mkdtempSync('/tmp/mcp-hub-test-');
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
     const config = join(dir, 'config.json');
     const source = join(dir, 'codex.toml');
     writeFileSync(
@@ -52,10 +51,12 @@ test(
     t.after(async () => {
       backend.stdin.end();
       await exited;
+      rmSync(dir, { recursive: true, force: true });
     });
     let state;
     createInterface({ input: backend.stdout }).on('line', (line) => {
-      state = JSON.parse(line);
+      const event = JSON.parse(line);
+      if (event.servers) state = event;
     });
     const waitFor = async (predicate) => {
       for (let i = 0; i < 150; i++) {
@@ -68,7 +69,7 @@ test(
     send({ op: 'discover', path: source });
     await waitFor((s) => s?.candidates?.length === 1);
     assert.equal(state.candidates[0].name, 'local');
-    send({ op: 'import', index: 0 });
+    send({ op: 'import', id: state.candidates[0].id });
     await waitFor((s) =>
       s?.servers?.some((x) => x.name === 'local' && x.status === 'Connected'),
     );

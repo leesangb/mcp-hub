@@ -13,7 +13,7 @@ anyhow = "1"
 plist = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
 futures-util = "0.3"
 axum = "0.8"
@@ -27,7 +27,7 @@ jsonc-parser = { version = "0.26", features = ["serde", "cst"] }
 base64 = "0.22"
 ring = "0.17"
 uuid = { version = "1", features = ["v4"] }
-p256 = { version = "0.13", features = ["pem", "ecdsa", "jwk"] }
+p256 = { version = "0.13", features = ["pem", "ecdsa"] }
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 libc = "0.2"
 jiff = "0.2"

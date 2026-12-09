@@ -37,9 +37,7 @@ const UPSTREAM_SOCKET: &str = "MCP_HUB_UPSTREAM_SOCKET";
 fn bridge() -> Result<()> {
     let endpoint = directory().join("agent.sock");
     if let Some(parent) = env::var_os(UPSTREAM_SOCKET)
-        && endpoint
-            .canonicalize()
-            .is_ok_and(|path| path == PathBuf::from(parent))
+        && endpoint.canonicalize().is_ok_and(|path| path == parent)
     {
         bail!("Cannot connect an upstream process back to the same hub");
     }

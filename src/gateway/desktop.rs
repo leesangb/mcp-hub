@@ -1,8 +1,6 @@
 use super::{Hub, V, json, ui_message};
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -19,17 +17,7 @@ struct Feed {
 static FEED: OnceLock<Feed> = OnceLock::new();
 
 pub(super) fn listen(dir: &Path, stdout: bool) -> Result<UnixListener> {
-    let path = dir.join("desktop.sock");
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        ensure!(
-            meta.file_type().is_socket(),
-            "Unexpected file at {}",
-            path.display()
-        );
-        fs::remove_file(&path)?;
-    }
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let listener = super::bind_socket(&dir.join("desktop.sock"))?;
     FEED.set(Feed {
         events: broadcast::channel(64).0,
         stdout,

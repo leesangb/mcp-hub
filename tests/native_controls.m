@@ -60,7 +60,7 @@ int main(void) {
         NSCAssert(cliInstall.enabled, @"General must offer CLI installation");
         [cliInstall performClick:nil];
         NSCAssert([commands.lastObject[@"op"] isEqual:@"installCLI"], @"Install the local command-line tool");
-        [ui apply:@{@"cliInstalled":@YES,@"cliError":NSNull.null}];
+        [ui apply:@{@"cliPath":@"/opt/homebrew/bin/mh",@"cliError":NSNull.null}];
         NSButton *installed = (NSButton *)controlWithText(ui.detail,korean ? @"CLI 설치됨" : @"CLI installed");
         NSCAssert(installed && !installed.enabled, @"Show confirmed installation");
         [commands removeAllObjects];

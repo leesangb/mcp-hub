@@ -75,7 +75,9 @@ extern "C" fn action(context: *mut c_void, message: *const c_char) {
         } else if cmd["op"] == "installCLI" {
             let result = crate::cli::install_link();
             let path = crate::cli::installed_path();
-            receive(&json!({"cliInstalled":path.is_some(),"cliPath":path,"cliError": result.err().map(|e|e.to_string())}).to_string());
+            receive(
+                &json!({"cliPath":path,"cliError": result.err().map(|e|e.to_string())}).to_string(),
+            );
         } else if cmd["op"] == "login" {
             let enable = cmd["enabled"]
                 .as_bool()
@@ -112,7 +114,7 @@ pub fn run(background: bool) {
     let cli_path = crate::cli::installed_path();
     let mut settings = json!({
         "agent": {"mcpServers": {"hub":entry}}, "configPath":directory().join("config.json"),
-        "login":login_path().is_file(), "cliInstalled":cli_path.is_some(), "cliPath":cli_path
+        "login":login_path().is_file(), "cliPath":cli_path
     });
     let mut link: DesktopLink = Arc::new(Mutex::new(None));
     if let Err(error) = daemon::ensure_running() {

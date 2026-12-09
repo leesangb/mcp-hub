@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock, atomic::Ordering},
     time::{Duration, Instant},
@@ -525,6 +525,13 @@ impl Hub {
                 return Ok(t.clone());
             }
         }
+        let mut matches = tools
+            .into_iter()
+            .filter(|tool| tool.raw == n || tool.source.config()["toolNames"][&tool.raw] == n)
+            .peekable();
+        let first = matches
+            .next()
+            .ok_or_else(|| rpc_error(-32602, "Unknown or disabled tool"))?;
         let sources = self.sources(scope);
         let owners = sources
             .iter()
@@ -535,29 +542,22 @@ impl Hub {
                     || obj(&e["toolNames"]).values().any(|v| v == n)
             })
             .count();
-        let mut matches = tools
-            .into_iter()
-            .filter(|t| t.raw == n || t.source.config()["toolNames"][&t.raw] == n);
-        if let Some(t) = matches.next() {
-            if owners == 1
-                && matches.next().is_none()
-                && (scope.is_some() || sources.iter().all(|s| s.peer().is_some()))
-            {
-                return Ok(t);
-            }
-            let mut options = self
-                .tools(scope)
-                .into_iter()
-                .filter(|r| r.raw == n || r.source.config()["toolNames"][&r.raw] == n)
-                .filter_map(|r| r.tool["name"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>();
-            options.sort();
-            return Err(rpc_error(
-                -32602,
-                format!("Ambiguous tool name. Use {}", options.join(" or ")),
-            ));
+        if owners == 1
+            && matches.peek().is_none()
+            && (scope.is_some() || sources.iter().all(|s| s.peer().is_some()))
+        {
+            return Ok(first);
         }
-        Err(rpc_error(-32602, "Unknown or disabled tool"))
+
+        let mut options: Vec<_> = std::iter::once(first)
+            .chain(matches)
+            .filter_map(|tool| tool.tool["name"].as_str().map(str::to_owned))
+            .collect();
+        options.sort();
+        Err(rpc_error(
+            -32602,
+            format!("Ambiguous tool name. Use {}", options.join(" or ")),
+        ))
     }
     fn publish(&self) {
         // Serialize the snapshot with config changes so an older server list cannot follow a newer one.
@@ -888,6 +888,18 @@ impl Hub {
         Ok(())
     }
 }
+fn bind_socket(path: &std::path::Path) -> Result<UnixListener> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(_) => bail!("Unexpected file at {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 pub async fn run(dir: PathBuf, daemon: bool) -> Result<()> {
     unsafe {
         libc::umask(0o077);
@@ -912,13 +924,9 @@ pub async fn run(dir: PathBuf, daemon: bool) -> Result<()> {
         }
     }
     let path = dir.join("agent.sock");
-    if path.exists() {
-        fs::remove_file(&path)?;
-    }
     let control = management::listen(&dir)?;
     let (control_tx, mut calls) = tokio::sync::mpsc::channel(32);
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let listener = bind_socket(&path)?;
     if !dir.join("config.json").exists() {
         config::write_json(&dir.join("config.json"), &json!({"mcpServers":{}}))?;
     }

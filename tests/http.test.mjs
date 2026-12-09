@@ -49,18 +49,19 @@ test(
       const updates = createInterface({ input: hub.stdout })[
         Symbol.asyncIterator
       ]();
-      while (
-        JSON.parse((await updates.next()).value).servers?.[0]?.status !==
-        'Connected'
-      ) {}
+      let snapshot;
+      do {
+        snapshot = JSON.parse((await updates.next()).value);
+      } while (snapshot.servers?.[0]?.status !== 'Connected');
       assert.equal((await fetch(origin + '/mcp')).status, 401);
       hub.stdin.write(JSON.stringify({ op: 'discover', url: origin }) + '\n');
-      let discovery;
+      let event, candidates = snapshot.candidates;
       do {
-        discovery = JSON.parse((await updates.next()).value);
-      } while (!discovery.candidates?.length);
-      assert.equal(discovery.candidates[0].name, 'local.mcp-hub/desktop');
-      assert.equal(discovery.candidates[0].target, origin);
+        event = JSON.parse((await updates.next()).value);
+        if (event.candidates) candidates = event.candidates;
+      } while (!Object.hasOwn(event, 'discoveryFinished'));
+      assert.equal(event.discoveryFailed, undefined);
+      assert.deepEqual(candidates, [], 'the hub must exclude its own HTTP endpoint');
       const catalog = await (
         await fetch(origin + '/.well-known/ai-catalog.json')
       ).json();

@@ -7,7 +7,7 @@ use std::{
     net::Shutdown,
     os::fd::AsRawFd,
     os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, OpenOptionsExt},
         net::UnixStream as ClientSocket,
     },
     path::Path,
@@ -92,16 +92,7 @@ pub(super) struct Call {
 }
 
 pub(super) fn listen(dir: &Path) -> Result<UnixListener> {
-    let path = dir.join(SOCKET);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,
-        Ok(_) => bail!("Unexpected file at {}", path.display()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    super::bind_socket(&dir.join(SOCKET))
 }
 
 pub(super) fn close(dir: &Path) -> Result<()> {

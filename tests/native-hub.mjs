@@ -1,4 +1,4 @@
-// Independent test driver for the same control pipe and socket used by GPUI and agents.
+// Independent test driver for the same control pipe and socket used by the desktop app and agents.
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
