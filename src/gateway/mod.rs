@@ -1,4 +1,8 @@
+mod clients;
 mod config;
+pub(crate) use config::write_private;
+mod desktop;
+pub(crate) mod management;
 mod names;
 use names::*;
 use serde_json::{Value as V, json};
@@ -10,10 +14,7 @@ fn obj(v: &V) -> &serde_json::Map<String, V> {
 fn arr(v: &V) -> &[V] {
     v.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
-fn ui_message(value: &V) -> std::io::Result<()> {
-    use std::io::Write;
-    writeln!(std::io::stdout().lock(), "{value}")
-}
+use desktop::emit as ui_message;
 mod agent;
 mod auth;
 mod cards;
@@ -41,6 +42,34 @@ const TASK: &str = "io.modelcontextprotocol/tasks";
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const EVENTS: &str = "io.modelcontextprotocol/events";
 const UI: &str = "io.modelcontextprotocol/ui";
+pub(crate) const HEALTH_INTERVALS: [u64; 6] = [0, 5, 15, 60, 180, 1440];
+
+fn health_minutes(config: Option<&V>) -> u64 {
+    config
+        .and_then(|v| v["healthCheckIntervalMinutes"].as_u64())
+        .filter(|v| HEALTH_INTERVALS.contains(v))
+        .unwrap_or(5)
+}
+
+struct HealthSchedule {
+    minutes: u64,
+    last: Instant,
+}
+
+impl HealthSchedule {
+    fn due(&mut self, now: Instant, minutes: u64) -> bool {
+        if minutes != self.minutes {
+            self.minutes = minutes;
+            self.last = now;
+        }
+        if minutes == 0 || now.duration_since(self.last) < Duration::from_secs(minutes * 60) {
+            return false;
+        }
+        self.last = now;
+        true
+    }
+}
+
 type SourceRef = Arc<Source>;
 struct Status {
     status: String,
@@ -159,7 +188,11 @@ impl Source {
         }
         {
             let mut s = self.state.write().unwrap();
-            s.checked = Some(jiff::Zoned::now().strftime("%H:%M:%S").to_string());
+            s.checked = Some(
+                jiff::Timestamp::now()
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
+            );
             match res {
                 Ok((p, tools)) => {
                     s.peer = Some(p);
@@ -273,19 +306,54 @@ struct Tool {
     raw: String,
     tool: V,
 }
+fn import_target(entry: &V) -> Option<String> {
+    entry["command"].as_str().map(str::to_owned).or_else(|| {
+        url::Url::parse(entry["url"].as_str()?)
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+    })
+}
+
+fn review_target(entry: &V) -> Option<String> {
+    if let Some(url) = entry["url"].as_str() {
+        let mut target = url::Url::parse(url).ok()?;
+        target.set_query(None);
+        target.set_fragment(None);
+        return Some(target.to_string());
+    }
+    import_target(entry)
+}
+
 struct Hub {
     dir: PathBuf,
     handles: Handles,
     sources: RwLock<Vec<SourceRef>>,
     config: Mutex<Option<V>>,
     discovered: Mutex<(Vec<V>, Vec<String>)>,
+    switch_undo: Mutex<Option<clients::SwitchUndo>>,
     discovery_id: std::sync::atomic::AtomicU64,
+    harness_connections: Mutex<HashMap<&'static str, String>>,
     previous: Mutex<(V, V)>,
     stop: CancellationToken,
     events: broadcast::Sender<(String, V)>,
     http: Mutex<Option<CancellationToken>>,
 }
 impl Hub {
+    fn confirm_harness(&self, harness: &'static str) {
+        let mut last = self.harness_connections.lock().unwrap();
+        let time = jiff::Timestamp::now()
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        if last.get(harness) != Some(&time) {
+            last.insert(harness, time);
+            let _ = ui_message(&json!({"harnessConnections":*last}));
+        }
+    }
+    fn report_harnesses(&self) -> std::io::Result<()> {
+        let reports = clients::reports(&self.dir);
+        let last = self.harness_connections.lock().unwrap();
+        ui_message(&json!({"harnesses":reports,"harnessConnections":*last}))
+    }
     fn sources(&self, scope: Option<&str>) -> Vec<SourceRef> {
         self.sources
             .read()
@@ -492,18 +560,54 @@ impl Hub {
         Err(rpc_error(-32602, "Unknown or disabled tool"))
     }
     fn publish(&self) {
-        let error = self.config.lock().unwrap().is_none();
+        // Serialize the snapshot with config changes so an older server list cannot follow a newer one.
+        let cfg = self.config.lock().unwrap();
+        let (error, minutes) = (cfg.is_none(), health_minutes(cfg.as_ref()));
         let catalog = self.tools(None);
         let mut state = vec![];
         for s in self.sources(None) {
             let e = s.config();
             let st = s.state.read().unwrap();
-            let tools=st.tools.iter().filter_map(|t|{let n=t["name"].as_str()?;Some(json!({"name":n,"public_name":catalog.iter().find(|x|x.source.name==s.name&&x.raw==n).map(|x|x.tool["name"].clone()).unwrap_or_else(||json!(alias(&s.name,n))),"enabled":config::allowed(&e,n)}))}).collect::<Vec<_>>();
-            state.push(json!({"name":s.name,"status":st.status,"latency":st.latency,"checked":st.checked,"transport":if e["command"].is_string(){"stdio"}else if e["type"]=="sse"{"SSE"}else{"HTTP"},"oauth":e["auth"]=="oauth"||st.status=="Authentication required","tools":tools}));
+            let tools = st.tools.iter().filter_map(|definition| {
+                let raw = definition["name"].as_str()?;
+                let public = catalog.iter().find(|t| t.source.name == s.name && t.raw == raw)
+                    .map(|t| t.tool["name"].clone()).unwrap_or_else(|| json!(alias(&s.name, raw)));
+                Some(json!({"name":raw, "public_name":public, "enabled":config::allowed(&e, raw),
+                    "description":definition["description"], "inputSchema":definition["inputSchema"],
+                    "outputSchema":definition["outputSchema"]}))
+            }).collect::<Vec<_>>();
+            state.push(json!({"name":s.name,"enabled":e["enabled"] != false,"status":st.status,"latency":st.latency,"checked":st.checked,"transport":config::transport(&e),"oauth":e["auth"]=="oauth"||st.status=="Authentication required","tools":tools}));
         }
+        let upstreams = cfg.as_ref().map(|c| obj(&c["mcpServers"]));
         let d = self.discovered.lock().unwrap();
-        let candidates=d.0.iter().enumerate().map(|(i,v)|{let e=&v["entry"];let target=e["command"].as_str().map(str::to_owned).or_else(||url::Url::parse(e["url"].as_str()?).ok().map(|u|u.origin().ascii_serialization()));json!({"index":i,"name":v["name"],"source":v["source"],"target":target,"exists":state.iter().any(|s|s["name"]==v["name"])})}).collect::<Vec<_>>();
-        let snap = json!({"error":if error{"Invalid config.json. Fix the file to reconnect."}else{""},"warnings":d.1,"servers":state,"candidates":candidates});
+        let candidates =
+            d.0.iter()
+                .enumerate()
+                .filter(|(_,v)| !config::points_to_http_hub(&v["entry"],cfg.as_ref().and_then(|c|c["agentHttp"]["port"].as_u64())))
+                .map(|(i, v)| {
+                    let e = &v["entry"];
+                    let target = import_target(e);
+                    let name = v["name"].as_str().unwrap_or("");
+                    let same_name = upstreams.and_then(|u|u.get(name));
+                    let conflict = same_name.is_some_and(|registered|!config::accepts_import(registered,e));
+                    let matches: Vec<_> = upstreams.into_iter().flat_map(|u|u.iter())
+                        .filter(|(_,registered)| config::accepts_import(registered,e))
+                        .map(|(k,_)|k).collect();
+                    let reuse = if same_name.is_none() && matches.len()==1 {Some(matches[0])} else {None};
+                    let ambiguous = same_name.is_none() && matches.len()>1;
+                    let registered = same_name.is_some();
+                    let different: std::collections::BTreeSet<_> = same_name.into_iter().flat_map(|old|
+                        obj(old).keys().chain(obj(e).keys()).filter(|k| old.get(*k) != e.get(*k))).collect();
+                    let mut suffix = 2;
+                    let mut suggested = format!("{name}-{suffix}");
+                    while upstreams.is_some_and(|map|map.contains_key(&suggested)) {
+                        suffix += 1; suggested = format!("{name}-{suffix}");
+                    }
+                    json!({"index":i, "id":v["id"], "name":v["name"], "source":v["source"],
+                "target":target,"file":v["path"],"registeredTarget":same_name.and_then(import_target),"differentFields":different,"suggestedName":suggested,"matches":matches,"exists":registered,"reuse":reuse,"conflict":conflict,"ambiguous":ambiguous,"canSwitch":v["client"].is_string()})
+                })
+                .collect::<Vec<_>>();
+        let snap = json!({"healthCheckIntervalMinutes":minutes,"error":if error{"Invalid config.json. Fix the file to reconnect."}else{""},"warnings":d.1,"servers":state,"candidates":candidates});
         let list = json!(catalog.into_iter().map(|r| r.tool).collect::<Vec<_>>());
         let mut prev = self.previous.lock().unwrap();
         let _ = ui_message(&snap);
@@ -526,27 +630,69 @@ impl Hub {
     }
     async fn action(self: &Arc<Self>, a: V) -> Result<()> {
         let op = a["op"].as_str().unwrap_or("");
+        if op == "checkClients" {
+            self.report_harnesses()?;
+            return Ok(());
+        }
+        if op == "undoSwitch" {
+            let mut last = self.switch_undo.lock().unwrap();
+            let receipt = last
+                .as_ref()
+                .filter(|r| {
+                    a["id"].as_str().and_then(|s| uuid::Uuid::parse_str(s).ok()) == Some(r.id)
+                })
+                .context("This switch is no longer available to undo.")?;
+            receipt.restore()?;
+            *last = None;
+            ui_message(
+                &json!({"switchUndo":null,"notice":"Direct connection restored. The server remains registered in MCP Hub. Reload the client to reconnect."}),
+            )?;
+            return Ok(());
+        }
+        if op == "testTool" {
+            let hub = self.clone();
+            tokio::spawn(async move {
+                let id = &a["requestId"];
+                let event = match agent::Session::test_tool(hub, &a).await {
+                    Ok(value) => json!({"toolCall":id,"result":value}),
+                    Err(error) => json!({"toolCall":id,"error":error}),
+                };
+                let _ = ui_message(&event);
+            });
+            return Ok(());
+        }
         if op == "discover" {
+            let request = a["requestId"].clone();
             let generation = self.discovery_id.fetch_add(1, Ordering::AcqRel) + 1;
             let hub = self.clone();
             tokio::spawn(async move {
                 let found = if let Some(u) = a["url"].as_str() {
                     cards::discover(u).await
                 } else {
-                    tokio::task::spawn_blocking(move || config::discover_file(a["path"].as_str()))
-                        .await
-                        .map_err(anyhow::Error::from)
+                    tokio::task::spawn_blocking(move || {
+                        config::discover_file(a["path"].as_str().map(std::path::Path::new))
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
                 };
                 if !hub.stop.is_cancelled()
                     && hub.discovery_id.load(Ordering::Acquire) == generation
                 {
                     match found {
-                        Ok(found) => {
+                        Ok(mut found) => {
+                            for candidate in &mut found.0 {
+                                candidate["id"] = json!(uuid::Uuid::new_v4().to_string());
+                            }
                             *hub.discovered.lock().unwrap() = found;
                             hub.publish();
+                            let _ = ui_message(&json!({"discoveryFinished":request}));
                         }
                         Err(_) => {
-                            let _ = ui_message(&json!({"notice":"Could not read server catalog."}));
+                            *hub.discovered.lock().unwrap() = Default::default();
+                            hub.publish();
+                            let _ = ui_message(
+                                &json!({"discoveryFinished":request,"discoveryFailed":true}),
+                            );
                         }
                     }
                 }
@@ -575,17 +721,144 @@ impl Hub {
                 }
                 return Ok(());
             }
-            "import" => {
-                let d = self.discovered.lock().unwrap();
-                let v =
-                    d.0.get(a["index"].as_u64().context("Missing candidate")? as usize)
-                        .context("Unknown candidate")?;
-                let n = v["name"].as_str().unwrap();
+            "addServer" => config::add_server(&mut cfg, name, &a["entry"])?,
+            "installClient" => {
+                let client = a["client"].as_str().context("Missing client")?;
+                let (message, _) = clients::install(
+                    &self.dir,
+                    client,
+                    &clients::path(client)?,
+                    None,
+                    a["registrationName"].as_str(),
+                    || Ok(()),
+                )?;
+                ui_message(&json!({"notice":message}))?;
+                return Ok(());
+            }
+            "import" | "importAndSwitch" | "previewImport" => {
+                let candidate = {
+                    let d = self.discovered.lock().unwrap();
+                    if let Some(id) = a["id"].as_str() {
+                        d.0.iter().find(|v| v["id"] == id)
+                    } else if op == "import" {
+                        a["index"].as_u64().and_then(|i| d.0.get(i as usize))
+                    } else {
+                        None
+                    }
+                    .cloned()
+                    .context("The server list changed. Scan again.")?
+                };
+                let original_name = candidate["name"].as_str().context("Missing server name")?;
+                if op == "previewImport" {
+                    let registered = cfg["mcpServers"].get(original_name);
+                    let mut preview = json!({"id":candidate["id"],"target":review_target(&candidate["entry"]),
+                        "registeredTarget":registered.and_then(review_target)});
+                    if candidate["client"].is_string() {
+                        match clients::switch_registration(&self.dir, &candidate, &cfg) {
+                            Ok(name) => preview["registrationName"] = json!(name),
+                            Err(error) => preview["switchError"] = json!(error.to_string()),
+                        }
+                    }
+                    ui_message(&json!({"importPreview":preview}))?;
+                    return Ok(());
+                }
+                let rename = a
+                    .get("destinationName")
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .context("Enter a server name")
+                    })
+                    .transpose()?;
+                let name = rename.unwrap_or(original_name);
                 ensure!(
-                    cfg["mcpServers"].get(n).is_none(),
-                    "Server already registered"
+                    rename.is_none() || a["reuse"].is_null(),
+                    "Choose a new name or an existing registration"
                 );
-                cfg["mcpServers"][n] = v["entry"].clone();
+                ensure!(
+                    rename.is_none() || !cfg["mcpServers"].as_object().unwrap().contains_key(name),
+                    "Server name is already in use"
+                );
+                config::validate_upstream(name, &candidate["entry"], &cfg)?;
+                let existing = cfg["mcpServers"].get(name);
+                if op == "importAndSwitch" {
+                    let client = candidate["client"]
+                        .as_str()
+                        .context("Choose a local client configuration")?;
+                    let file = candidate["path"].as_str().context("Missing source file")?;
+                    let result = clients::install(
+                        &self.dir,
+                        client,
+                        file.as_ref(),
+                        Some(&candidate),
+                        a["registrationName"].as_str(),
+                        || {
+                            let mut latest = config::load(&self.dir)?;
+                            config::validate_upstream(name, &candidate["entry"], &latest)?;
+                            ensure!(
+                                rename.is_none() || latest["mcpServers"].get(name).is_none(),
+                                "Server name is already in use"
+                            );
+                            if let Some(reuse) = a["reuse"].as_str() {
+                                ensure!(
+                                    latest["mcpServers"].get(reuse).is_some_and(|e| {
+                                        config::accepts_import(e, &candidate["entry"])
+                                    }),
+                                    "Client configuration changed. Try again."
+                                );
+                            } else if let Some(registered) = latest["mcpServers"].get(name) {
+                                ensure!(
+                                    config::accepts_import(registered, &candidate["entry"]),
+                                    "A different server or tool policy is registered under this name"
+                                );
+                            } else {
+                                latest["mcpServers"][name] = candidate["entry"].clone();
+                                config::write_json(&self.dir.join("config.json"), &latest)?;
+                            }
+                            Ok(())
+                        },
+                    );
+                    self.sync();
+                    let (message, undo) = result?;
+                    let descriptor = undo.as_ref().map(|r|json!({"id":r.id.to_string(),"client":client,"name":candidate["name"],"path":file,"backup":r.backup}));
+                    *self.switch_undo.lock().unwrap() = undo;
+                    self.discovered
+                        .lock()
+                        .unwrap()
+                        .0
+                        .retain(|v| v["id"] != candidate["id"]);
+                    self.publish();
+                    ui_message(&json!({"notice":message,"switchUndo":descriptor}))?;
+                    return Ok(());
+                }
+                ensure!(existing.is_none(), "Server already registered");
+                cfg["mcpServers"][name] = candidate["entry"].clone();
+                config::write_json(&self.dir.join("config.json"), &cfg)?;
+                self.sync();
+                ui_message(&json!({"importedAs":name}))?;
+                return Ok(());
+            }
+            "setHealthInterval" => {
+                let minutes = a["minutes"]
+                    .as_u64()
+                    .filter(|v| HEALTH_INTERVALS.contains(v))
+                    .context("Unsupported health check interval")?;
+                cfg["healthCheckIntervalMinutes"] = json!(minutes);
+            }
+            "setServerEnabled" => {
+                let enabled = a["enabled"]
+                    .as_bool()
+                    .context("Expected boolean for enabled")?;
+                let entry = cfg["mcpServers"].get_mut(name).context("Server removed")?;
+                if enabled && entry["enabled"] == false {
+                    entry
+                        .as_object_mut()
+                        .context("Expected server object")?
+                        .shift_remove("enabled");
+                } else if !enabled {
+                    entry["enabled"] = json!(false);
+                }
             }
             "toggle" => {
                 let n = a["tool"].as_str().context("Expected tool")?;
@@ -615,7 +888,7 @@ impl Hub {
         Ok(())
     }
 }
-pub async fn run(dir: PathBuf) -> Result<()> {
+pub async fn run(dir: PathBuf, daemon: bool) -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
@@ -628,11 +901,22 @@ pub async fn run(dir: PathBuf) -> Result<()> {
         .create(true)
         .truncate(false)
         .open(dir.join("broker.lock"))?;
-    lock.try_lock().context("Another gateway is running")?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            Err(e) => return Err(e).context("Another gateway is running"),
+        }
+    }
     let path = dir.join("agent.sock");
     if path.exists() {
         fs::remove_file(&path)?;
     }
+    let control = management::listen(&dir)?;
+    let (control_tx, mut calls) = tokio::sync::mpsc::channel(32);
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     if !dir.join("config.json").exists() {
@@ -644,53 +928,102 @@ pub async fn run(dir: PathBuf) -> Result<()> {
         events: broadcast::channel(256).0,
         config: Default::default(),
         discovered: Default::default(),
+        switch_undo: Default::default(),
         discovery_id: Default::default(),
+        harness_connections: Default::default(),
         sources: Default::default(),
         previous: Default::default(),
         stop: CancellationToken::new(),
         http: Default::default(),
     });
+    let desktop = desktop::listen(&h.dir, !daemon)?;
     h.sync();
     let mut signals = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let (desktop_tx, mut commands) = tokio::sync::mpsc::channel(32);
     let (lines_tx, mut lines) = tokio::sync::mpsc::channel(32);
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::stdin()
-            .lock()
-            .lines()
-            .map_while(std::result::Result::ok)
-        {
-            if lines_tx.blocking_send(line).is_err() {
-                break;
+    if !daemon {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin()
+                .lock()
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                if let Ok(action) = serde_json::from_str(&line)
+                    && lines_tx.blocking_send(action).is_err()
+                {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
     let mut poll = tokio::time::interval(Duration::from_secs(1));
-    let mut health = Instant::now();
+    let mut health = HealthSchedule {
+        minutes: health_minutes(h.config.lock().unwrap().as_ref()),
+        last: Instant::now(),
+    };
     loop {
         tokio::select! {
             _=signals.recv()=>break,
+            client=control.accept()=>{let(socket,_)=client?;management::receive(socket,control_tx.clone(),h.stop.clone());}
+            Some(call)=calls.recv()=>management::handle(&h,call).await,
             client=listener.accept()=>{let(socket,_)=client?;agent::socket(h.clone(),socket);}
-            line=lines.recv()=>{
-                let Some(line)=line else{break};
-                if let Ok(action)=serde_json::from_str(&line) && h.action(action).await.is_err(){
-                    let _=ui_message(&json!({"notice":"Could not apply change. Check config.json and refresh."}));
-                }
+            _=h.stop.cancelled()=>break,
+            client=desktop.accept()=>{let(socket,_)=client?;let _=desktop::accept(socket,&h,desktop_tx.clone());}
+            Some(action)=commands.recv()=>desktop::action(&h,action).await,
+            line=lines.recv(), if !daemon => {
+                let Some(action)=line else{break};
+                desktop::action(&h,action).await;
             }
             _=poll.tick()=>{
                 h.sync();
-                if health.elapsed()>=Duration::from_secs(30){
-                    for s in h.sources(None){h.refresh(s,false);}
-                    health=Instant::now();
+                let minutes = health_minutes(h.config.lock().unwrap().as_ref());
+                if health.due(Instant::now(), minutes) {
+                    for s in h.sources(None) {
+                        if s.entry.read().unwrap()["enabled"] != false { h.refresh(s, false); }
+                    }
                 }
             }
         }
     }
     h.stop.cancel();
+    drop(desktop);
+    fs::remove_file(h.dir.join("desktop.sock"))?;
+    drop(control);
+    management::close(&h.dir)?;
     drop(listener);
     if path.exists() {
         fs::remove_file(path)?;
     }
     wire::wait_children().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn health_checks_follow_the_selected_period_without_catching_up_after_manual_mode() {
+        assert_eq!(health_minutes(Some(&json!({"mcpServers":{}}))), 5);
+        let start = Instant::now();
+        let mut schedule = HealthSchedule {
+            minutes: 0,
+            last: start,
+        };
+        let mut now = start;
+        for minutes in [5, 15, 60, 180, 1440] {
+            assert!(!schedule.due(now, minutes));
+            now += Duration::from_secs(minutes * 60 - 1);
+            assert!(!schedule.due(now, minutes));
+            now += Duration::from_secs(1);
+            assert!(schedule.due(now, minutes));
+            assert!(!schedule.due(now, minutes));
+        }
+        assert!(!schedule.due(now, 0));
+        now += Duration::from_secs(2 * 86400);
+        assert!(!schedule.due(now, 0));
+        assert!(!schedule.due(now, 5));
+        assert!(schedule.due(now + Duration::from_secs(300), 5));
+    }
 }

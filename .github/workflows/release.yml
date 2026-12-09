@@ -1,0 +1,89 @@
+name: macOS release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select Rust toolchain
+        run: rustup override set 1.100.1
+      - name: Check release version
+        id: version
+        run: |
+          package=$(cargo pkgid --locked)
+          tag="v${package##*[#@]}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::Expected $tag for this Cargo package, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Test
+        run: TMPDIR=/tmp cargo test --locked
+      - name: Build and verify DMG
+        run: ./scripts/dmg.sh --release
+      - name: Test release installer
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          export HOME="$(mktemp -d)"
+          assets="dist/releases/$TAG"
+          /bin/sh "$assets/install.sh" "$assets/MCP-Hub-macOS-arm64.dmg"
+          "$HOME/.local/bin/mh" status
+          test "$(plutil -extract CFBundleShortVersionString raw "$HOME/Applications/mcp-hub.app/Contents/Info.plist")" = "${TAG#v}"
+      - name: Save release files
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release
+          if-no-files-found: error
+          path: |
+            dist/releases/${{ steps.version.outputs.tag }}/MCP-Hub-macOS-arm64.dmg
+            dist/releases/${{ steps.version.outputs.tag }}/install.sh
+
+  publish:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'leesangb/mcp-hub'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Publish tested files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$draft" == false ]]; then
+              gh release view "$TAG" --json assets | jq -e '
+                [.assets[] | select(.state == "uploaded") | .name] |
+                contains(["install.sh", "MCP-Hub-macOS-arm64.dmg"])'
+              echo "$TAG is already published"
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --verify-tag --draft --generate-notes \
+              --title "MCP Hub ${TAG#v}" \
+              --notes "Apple Silicon macOS build with an ad hoc signature. macOS may request first-launch approval."
+          fi
+          gh release upload "$TAG" MCP-Hub-macOS-arm64.dmg install.sh --clobber
+          gh release edit "$TAG" --draft=false

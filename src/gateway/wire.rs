@@ -402,6 +402,9 @@ impl Peer {
             for (k, v) in obj(&e["env"]) {
                 c.env(k, config::expand(v.as_str().unwrap())?);
             }
+            if let Ok(endpoint) = crate::directory().join("agent.sock").canonicalize() {
+                c.env(crate::UPSTREAM_SOCKET, endpoint);
+            }
             child = Some(
                 c.stdin(Stdio::piped())
                     .stdout(Stdio::piped())

@@ -11,6 +11,14 @@ use std::{
 use url::Url;
 
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_checked(path, bytes, || Ok(()))
+}
+
+pub(super) fn write_private_checked(
+    path: &Path,
+    bytes: &[u8],
+    before_replace: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("Missing parent directory")?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -25,12 +33,13 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let result = (|| {
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        before_replace()?;
+        Ok(fs::rename(&tmp, path)?)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
-    Ok(result?)
+    result
 }
 pub fn write_json(path: &Path, v: &V) -> Result<()> {
     let mut data = serde_json::to_vec_pretty(v)?;
@@ -53,12 +62,12 @@ pub fn safe_url(s: &str) -> Result<Url> {
 pub fn env_value(k: &str) -> Result<String> {
     std::env::var(k).with_context(|| format!("Missing environment variable {k}"))
 }
+static ENV_REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{(?:env:)?([A-Za-z_][A-Za-z_0-9]*)\}").unwrap());
 pub fn expand(s: &str) -> Result<String> {
-    static VAR: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\$\{(?:env:)?([A-Za-z_][A-Za-z_0-9]*)\}").unwrap());
     let mut out = String::new();
     let mut offset = 0;
-    for cap in VAR.captures_iter(s) {
+    for cap in ENV_REFERENCE.captures_iter(s) {
         let m = cap.get(0).unwrap();
         out.push_str(&s[offset..m.start()]);
         out.push_str(&env_value(&cap[1])?);
@@ -66,6 +75,60 @@ pub fn expand(s: &str) -> Result<String> {
     }
     out.push_str(&s[offset..]);
     Ok(out)
+}
+pub(super) fn points_to_http_hub(entry: &V, port: Option<u64>) -> bool {
+    let Some(port) = port else { return false };
+    let Some(url) = ["url", "serverUrl", "baseUrl"]
+        .iter()
+        .find_map(|k| entry[*k].as_str())
+        .and_then(|s| expand(s).ok())
+        .and_then(|s| Url::parse(&s).ok())
+    else {
+        return false;
+    };
+    url.scheme() == "http"
+        && matches!(
+            url.host_str(),
+            Some("localhost" | "localhost." | "127.0.0.1" | "[::1]")
+        )
+        && url.port_or_known_default().map(u64::from) == Some(port)
+        && matches!(url.path(), "/mcp" | "/sse")
+}
+
+pub(super) fn hub_executable(cmd: &str, entry: &V) -> bool {
+    let executable = Path::new(cmd);
+    let named_hub = |p: &Path| {
+        p.file_name()
+            .is_some_and(|n| n == "mcp-hub" || n == "mcp-tui")
+    };
+    if named_hub(executable) {
+        return true;
+    }
+    let resolves_to_hub = |p: &Path| p.canonicalize().is_ok_and(|target| named_hub(&target));
+    let cwd = Path::new(entry["cwd"].as_str().unwrap_or("."));
+    if cmd.contains('/') {
+        return resolves_to_hub(&cwd.join(executable));
+    }
+    let search = entry["env"]["PATH"]
+        .as_str()
+        .and_then(|s| expand(s).ok())
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    search.is_some_and(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| cwd.join(dir).join(cmd))
+            .find(|p| p.is_file())
+            .is_some_and(|p| resolves_to_hub(&p))
+    })
+}
+
+pub fn validate_upstream(name: &str, entry: &V, cfg: &V) -> Result<()> {
+    validate(name, entry)?;
+    ensure!(
+        !points_to_http_hub(entry, cfg["agentHttp"]["port"].as_u64()),
+        "Cannot register the hub as an upstream"
+    );
+    Ok(())
 }
 pub fn validate(name: &str, e: &V) -> Result<()> {
     ensure!(!name.trim().is_empty(), "Empty server name");
@@ -123,7 +186,7 @@ pub fn validate(name: &str, e: &V) -> Result<()> {
     );
     if let Some(cmd) = command {
         ensure!(
-            Path::new(cmd).file_name().and_then(|s| s.to_str()) != Some("mcp-hub"),
+            !hub_executable(cmd, e),
             "Cannot register the hub as an upstream"
         );
         ensure!(
@@ -235,7 +298,7 @@ pub fn load(dir: &Path) -> Result<V> {
         .as_object()
         .context("Missing mcpServers")?
     {
-        validate(name, e)?;
+        validate_upstream(name, e, &cfg)?;
     }
     if let Some(h) = cfg.get("agentHttp") {
         ensure!(
@@ -245,6 +308,24 @@ pub fn load(dir: &Path) -> Result<V> {
         );
     }
     Ok(cfg)
+}
+pub fn add_server(cfg: &mut V, name: &str, entry: &V) -> Result<()> {
+    ensure!(
+        cfg["mcpServers"].get(name).is_none(),
+        "Server already registered"
+    );
+    validate_upstream(name, entry, cfg)?;
+    cfg["mcpServers"][name] = entry.clone();
+    Ok(())
+}
+pub fn transport(entry: &V) -> &'static str {
+    if entry["command"].is_string() {
+        "stdio"
+    } else if entry["type"] == "sse" {
+        "SSE"
+    } else {
+        "HTTP"
+    }
 }
 pub fn allowed(e: &V, name: &str) -> bool {
     !arr(&e["disabledTools"]).iter().any(|n| n == name)
@@ -257,8 +338,92 @@ pub fn connection_key(e: &V) -> V {
     }
     e
 }
-fn import_entry(path: &Path, name: &str, raw: &V) -> Result<V> {
+pub fn accepts_import(registered: &V, source: &V) -> bool {
+    let transport = |entry: &V| {
+        let mut normalized = connection_key(entry);
+        let map = normalized.as_object_mut().unwrap();
+        if matches!(
+            map.get("type").and_then(V::as_str),
+            Some("stdio" | "http" | "streamable-http")
+        ) {
+            map.shift_remove("type");
+        }
+        for key in ["args", "env", "headers"] {
+            if map.get(key).is_some_and(|v| {
+                v.as_array().is_some_and(Vec::is_empty)
+                    || v.as_object().is_some_and(|m| m.is_empty())
+            }) {
+                map.shift_remove(key);
+            }
+        }
+        if map.get("enabled").is_some_and(|v| v == true) {
+            map.shift_remove("enabled");
+        }
+        normalized
+    };
+    transport(registered) == transport(source)
+        && ["disabledTools", "enabledTools", "toolNames"]
+            .iter()
+            .all(|key| {
+                source
+                    .get(*key)
+                    .is_none_or(|policy| registered.get(*key) == Some(policy))
+            })
+}
+pub(super) fn import_entry(path: &Path, client: &str, name: &str, raw: &V) -> Result<V> {
     let mut e = raw.as_object().context("Invalid server")?.clone();
+    if client == "OpenCode" {
+        match e.get("type").and_then(V::as_str) {
+            Some("local") => {
+                let cmd = e
+                    .get("command")
+                    .and_then(V::as_array)
+                    .context("Expected command array")?;
+                ensure!(
+                    !cmd.is_empty() && cmd.iter().all(V::is_string),
+                    "Invalid command"
+                );
+                let cwd = e.get("cwd").and_then(V::as_str);
+                let workspace_path =
+                    |s: &str| s == "." || s == ".." || s.starts_with("./") || s.starts_with("../");
+                ensure!(
+                    cwd.is_none_or(|v| Path::new(v).is_absolute())
+                        && (cwd.is_some() || !cmd.iter().filter_map(V::as_str).any(workspace_path)),
+                    "Requires the OpenCode workspace directory"
+                );
+                let (program, args) = (cmd[0].clone(), json!(&cmd[1..]));
+                e.insert("command".into(), program);
+                e.insert("args".into(), args);
+                e.insert("type".into(), json!("stdio"));
+            }
+            Some("remote") => {
+                e.insert("type".into(), json!("http"));
+            }
+            _ => bail!("Unknown OpenCode transport"),
+        }
+        if let Some(env) = e.shift_remove("environment") {
+            e.insert("env".into(), env);
+        }
+        for key in ["headers", "env"] {
+            if let Some(map) = e.get_mut(key).and_then(V::as_object_mut) {
+                for value in map.values_mut() {
+                    if let Some(text) = value.as_str() {
+                        static ENV: LazyLock<Regex> = LazyLock::new(|| {
+                            Regex::new(r"\{env:([A-Za-z_][A-Za-z_0-9]*)\}").unwrap()
+                        });
+                        *value = json!(
+                            ENV.replace_all(text, |c: &regex::Captures| format!("${{{}}}", &c[1]))
+                        );
+                    }
+                }
+            }
+        }
+        let text = serde_json::to_string(&e)?;
+        ensure!(
+            !text.contains("{file:") && !text.contains("{env:"),
+            "Unsupported OpenCode substitution"
+        );
+    }
     e.shift_remove("disabled");
     for (old, new) in [
         ("env_vars", "envVars"),
@@ -300,56 +465,44 @@ fn import_entry(path: &Path, name: &str, raw: &V) -> Result<V> {
         e.insert("command".into(), json!(p));
     }
     let e = V::Object(e);
-    let raw = e.to_string();
-    ensure!(
-        ![
-            "${input:",
-            "${input}",
-            "${workspaceFolder:",
-            "${workspaceFolder}",
-            "${command:",
-            "${command}",
-            "${config:",
-            "${config}"
-        ]
-        .iter()
-        .any(|p| raw.contains(p))
-            && !arr(&e["args"])
-                .iter()
-                .filter_map(V::as_str)
-                .any(|s| s.contains("${")),
-        "Unsupported substitution"
-    );
+    for (field, value) in obj(&e) {
+        let text = value.to_string();
+        let expandable = matches!(field.as_str(), "env" | "headers" | "url");
+        ensure!(
+            if expandable {
+                !ENV_REFERENCE.replace_all(&text, "").contains("${")
+            } else {
+                !text.contains("${")
+            },
+            "Unsupported substitution"
+        );
+    }
     validate(name, &e)?;
     Ok(e)
 }
-pub fn discover_file(selected: Option<&str>) -> (Vec<V>, Vec<String>) {
+pub fn discover_file(selected: Option<&Path>) -> (Vec<V>, Vec<String>) {
     let home = super::super::home();
     let files: Vec<(&str, PathBuf)> = if let Some(p) = selected {
         vec![("Selected file", p.into())]
     } else {
-        [
-            (
-                "Claude Desktop",
-                "Library/Application Support/Claude/claude_desktop_config.json",
-            ),
-            (
-                "Claude Desktop",
-                "Library/Application Support/Claude/settings.json",
-            ),
-            ("Claude Code", ".claude.json"),
-            ("Claude Code", ".claude/mcp.json"),
-            ("Cursor", ".cursor/mcp.json"),
-            ("Cursor", "Library/Application Support/Cursor/User/mcp.json"),
-            ("Codex", ".codex/config.toml"),
-            ("VS Code", "Library/Application Support/Code/User/mcp.json"),
-            ("Windsurf", ".codeium/windsurf/mcp_config.json"),
-            ("mcporter", ".mcporter/mcporter.json"),
-            ("mcporter", ".mcporter/mcporter.jsonc"),
-        ]
-        .into_iter()
-        .map(|(s, p)| (s, home.join(p)))
-        .collect()
+        let mut paths: Vec<_> = clients::CLIENTS
+            .iter()
+            .filter_map(|&label| clients::path(label).ok().map(|path| (label, path)))
+            .collect();
+        paths.extend(
+            [
+                (
+                    "Claude Desktop",
+                    "Library/Application Support/Claude/settings.json",
+                ),
+                ("Claude Code", ".claude/mcp.json"),
+                ("Cursor", "Library/Application Support/Cursor/User/mcp.json"),
+                ("mcporter", ".mcporter/mcporter.json"),
+                ("mcporter", ".mcporter/mcporter.jsonc"),
+            ]
+            .map(|(label, p)| (label, home.join(p))),
+        );
+        paths
     };
     let mut out = vec![];
     let mut warnings = vec![];
@@ -362,31 +515,93 @@ pub fn discover_file(selected: Option<&str>) -> (Vec<V>, Vec<String>) {
                 continue;
             }
         };
-        let doc: Result<V> = (|| {
-            Ok(if path.extension().is_some_and(|e| e == "toml") {
-                serde_json::to_value(toml::from_str::<toml::Value>(&raw)?)?
-            } else {
-                jsonc_parser::parse_to_serde_value(&raw, &Default::default())?
-                    .context("Empty configuration")?
-            })
-        })();
+        let client = clients::identify(&path);
+        let doc = clients::parse(&raw, path.extension().is_some_and(|e| e == "toml"));
         let Ok(doc) = doc else {
             warnings.push(format!("Could not read {label}"));
             continue;
         };
-        for (name, v) in obj(doc
-            .get("mcpServers")
-            .or(doc.get("mcp_servers"))
-            .unwrap_or(&doc["servers"]))
-        {
-            if v["enabled"] == false || v["disabled"] == true {
-                continue;
+        let map = if let Some(client) = client {
+            clients::keys(client, &doc)
+                .iter()
+                .try_fold(&doc, |v, k| v.get(*k))
+        } else {
+            doc.get("mcpServers")
+                .or(doc.get("mcp_servers"))
+                .or(doc.get("servers"))
+        };
+        let label = client.unwrap_or(label);
+        let mut scopes = vec![(None, map)];
+        if client == Some("Claude Code") {
+            for (project, settings) in obj(&doc["projects"]) {
+                scopes.push((Some(project.as_str()), settings.get("mcpServers")));
             }
-            match import_entry(&path, name, v) {
-                Ok(entry) => out.push(json!({"source":label,"name":name,"entry":entry})),
-                Err(_) => warnings.push(format!("{label} / {name} has an unsupported setting")),
+        }
+        for (project, map) in scopes {
+            let Some(map) = map.and_then(V::as_object) else {
+                continue;
+            };
+            let source = project.map_or_else(|| label.to_owned(), |p| format!("{label} · {p}"));
+            for (name, v) in map {
+                let program = v["command"]
+                    .as_str()
+                    .or_else(|| v["command"].get(0)?.as_str());
+                if program.is_some_and(|p| hub_executable(p, v))
+                    || v["enabled"] == false
+                    || v["disabled"] == true
+                {
+                    continue;
+                }
+                let base = project.map(|p| Path::new(p).join(".mcp.json"));
+                let project_substitution = client == Some("Claude Code")
+                    && (project.is_some() || path.ends_with(".mcp.json"))
+                    && ["url", "headers"]
+                        .iter()
+                        .any(|key| v[*key].to_string().contains("${"));
+                let entry = if project_substitution {
+                    Err(anyhow::anyhow!("Project credential substitution"))
+                } else {
+                    import_entry(base.as_deref().unwrap_or(&path), label, name, v)
+                };
+                match entry {
+                    Ok(entry) => out.push(json!({"source":source,"name":name,"entry":entry,
+                        "client":client,"path":path,"raw":v,"project":project})),
+                    Err(_) => {
+                        warnings.push(format!("{source} / {name} has an unsupported setting"))
+                    }
+                }
             }
         }
     }
     (out, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_validation_rejects_the_hubs_own_transports() -> Result<()> {
+        let cfg = json!({"agentHttp":{"port":4180}});
+        let dir = std::env::temp_dir().join(format!("hub-alias-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        fs::File::create(dir.join("mcp-hub"))?;
+        std::os::unix::fs::symlink(dir.join("mcp-hub"), dir.join("bridge"))?;
+        let alias = json!({"command":"./bridge","cwd":dir,"args":["--stdio"]});
+        assert!(validate_upstream("alias", &alias, &cfg).is_err());
+        for url in [
+            "http://localhost:4180/mcp?server=example",
+            "http://127.0.0.1:4180/sse",
+        ] {
+            assert!(validate_upstream("itself", &json!({"url":url}), &cfg).is_err());
+        }
+        validate_upstream("another", &json!({"url":"http://localhost:4181/mcp"}), &cfg)?;
+        validate_upstream(
+            "other-path",
+            &json!({"url":"http://localhost:4180/other"}),
+            &cfg,
+        )?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

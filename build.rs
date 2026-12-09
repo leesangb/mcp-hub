@@ -1,0 +1,23 @@
+fn main() {
+    println!("cargo:rerun-if-changed=native/Localization.h");
+    println!("cargo:rerun-if-changed=native/Localization.m");
+    println!("cargo:rerun-if-changed=native/Dashboard.m");
+    println!("cargo:rerun-if-changed=native/ToolSearch.h");
+    println!("cargo:rerun-if-changed=native/ToolSearch.m");
+    println!("cargo:rerun-if-changed=native/ToolInspector.h");
+    println!("cargo:rerun-if-changed=native/ToolInspector.m");
+    println!("cargo:rerun-if-changed=native/ToolArguments.h");
+    println!("cargo:rerun-if-changed=native/ToolArguments.m");
+    println!("cargo:rerun-if-changed=native/ServerEditor.h");
+    println!("cargo:rerun-if-changed=native/ServerEditor.m");
+    cc::Build::new()
+        .file("native/Localization.m")
+        .file("native/Dashboard.m")
+        .file("native/ToolSearch.m")
+        .file("native/ToolInspector.m")
+        .file("native/ToolArguments.m")
+        .file("native/ServerEditor.m")
+        .flag("-fobjc-arc")
+        .compile("hub_desktop");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+}

@@ -34,6 +34,7 @@ pub(super) struct Session {
     pub scope: Option<String>,
     pub stop: CancellationToken,
     init: Mutex<V>,
+    local_bridge: bool,
     level: Mutex<V>,
     private: AsyncMutex<HashMap<String, Arc<Peer>>>,
     responses: Mutex<HashMap<String, Answer>>,
@@ -108,9 +109,32 @@ fn with_status(mut v: V, modern: bool) -> V {
     }
     v
 }
+fn harness_name(info: &V, local_bridge: bool) -> Option<&'static str> {
+    match info["name"].as_str()?.trim().to_ascii_lowercase().as_str() {
+        "codex" | "codex-mcp-client" | "openai-mcp (codex)" => Some("Codex"),
+        "claude-code" | "claude code" => Some("Claude Code"),
+        "claude-desktop" | "claude desktop" => Some("Claude Desktop"),
+        // The hosted Claude connector also reports claude-ai over HTTP.
+        "claude-ai" if local_bridge => Some("Claude Desktop"),
+        "opencode" => Some("OpenCode"),
+        "cursor" | "cursor-vscode" => Some("Cursor"),
+        "vscode" | "visual studio code" | "visual studio code - insiders" => Some("VS Code"),
+        "windsurf" | "windsurf-client" => Some("Windsurf"),
+        _ => None,
+    }
+}
 impl Session {
     pub fn new(h: Arc<Hub>, scope: Option<String>, sink: Sink) -> Arc<Self> {
+        Self::with_transport(h, scope, sink, false)
+    }
+    fn with_transport(
+        h: Arc<Hub>,
+        scope: Option<String>,
+        sink: Sink,
+        local_bridge: bool,
+    ) -> Arc<Self> {
         let s = Arc::new(Self {
+            local_bridge,
             stop: h.stop.child_token(),
             hub: h,
             scope,
@@ -192,7 +216,12 @@ impl Session {
         let m = f["method"].as_str().unwrap().to_owned();
         let p = f.get("params").cloned().unwrap_or_else(|| json!({}));
         if id.is_null() {
-            if m == "notifications/cancelled" {
+            if m == "notifications/initialized" {
+                let init = self.init.lock().unwrap();
+                if let Some(harness) = harness_name(&init["clientInfo"], self.local_bridge) {
+                    self.hub.confirm_harness(harness);
+                }
+            } else if m == "notifications/cancelled" {
                 if let Some(t) = self
                     .running
                     .lock()
@@ -217,6 +246,13 @@ impl Session {
             return;
         }
         let modern = p["_meta"].get(VERSION).is_some() || m == "server/discover";
+        let harness = if modern {
+            harness_name(&p["_meta"][CLIENT], self.local_bridge)
+        } else if m != "initialize" {
+            harness_name(&self.init.lock().unwrap()["clientInfo"], self.local_bridge)
+        } else {
+            None
+        };
         let tracked = exchange.is_none();
         let token = exchange.unwrap_or_else(|| self.stop.child_token());
         if tracked {
@@ -228,13 +264,18 @@ impl Session {
         let s = self.clone();
         tokio::spawn(async move {
             let answer = s
-                .dispatch(&m, p, &id, modern, &out, &token)
+                .dispatch(&m, p, &id, modern, &out, &token, None)
                 .await
                 .map(|v| if modern { stamp(v) } else { v });
             if tracked {
                 s.running.lock().unwrap().remove(&id.to_string());
             }
-            let _ = out.send(response(&id, answer));
+            let confirmed = harness.filter(|_| answer.is_ok());
+            if out.send(response(&id, answer)).is_ok()
+                && let Some(harness) = confirmed
+            {
+                s.hub.confirm_harness(harness);
+            }
         });
     }
     pub async fn release(&self) {
@@ -378,6 +419,41 @@ impl Session {
         self.responses.lock().unwrap().remove(&id.to_string());
         ret
     }
+    pub(super) async fn test_tool(hub: Arc<Hub>, command: &V) -> Rpc {
+        let server = command["name"]
+            .as_str()
+            .ok_or_else(|| bad("Missing server"))?;
+        let raw = command["tool"]
+            .as_str()
+            .ok_or_else(|| bad("Missing tool"))?;
+        if !command["arguments"].is_object() {
+            return Err(bad("Arguments must be a JSON object"));
+        }
+        hub.sync();
+        let tool = hub
+            .tools(Some(server))
+            .into_iter()
+            .find(|t| t.raw == raw)
+            .ok_or_else(|| bad("Tool is unavailable or disabled"))?;
+        let params = json!({"name":tool.tool["name"],"arguments":command["arguments"],
+            "_meta":{VERSION:CURRENT,CAPS:{}}});
+        let (out, _) = mpsc::unbounded_channel();
+        let session = Self::new(hub, Some(server.to_owned()), out.clone());
+        let result = session
+            .dispatch(
+                "tools/call",
+                params,
+                &command["requestId"],
+                true,
+                &out,
+                &session.stop,
+                Some(tool),
+            )
+            .await;
+        session.stop.cancel();
+        session.release().await;
+        result
+    }
     async fn dispatch(
         self: &Arc<Self>,
         m: &str,
@@ -386,6 +462,7 @@ impl Session {
         modern: bool,
         out: &Sink,
         t: &CancellationToken,
+        selected_tool: Option<Tool>,
     ) -> Rpc {
         self.hub.ready().await;
         if let Some(v) = p["_meta"][VERSION].as_str()
@@ -513,9 +590,12 @@ impl Session {
         let mut headers = HeaderMap::new();
         let s = match m {
             "tools/call" => {
-                let r = self
-                    .hub
-                    .lookup(p["name"].as_str().unwrap_or(""), self.scope.as_deref())?;
+                let r = match selected_tool {
+                    Some(tool) => tool,
+                    None => self
+                        .hub
+                        .lookup(p["name"].as_str().unwrap_or(""), self.scope.as_deref())?,
+                };
                 task_support = r.tool["execution"]["taskSupport"]
                     .as_str()
                     .map(str::to_owned);
@@ -1289,7 +1369,7 @@ impl Session {
 pub fn socket(h: Arc<Hub>, socket: UnixStream) {
     let (r, mut w) = socket.into_split();
     let (tx, mut out) = mpsc::unbounded_channel();
-    let s = Session::new(h, None, tx.clone());
+    let s = Session::with_transport(h, None, tx.clone(), true);
     let t = s.stop.clone();
     tokio::spawn(async move {
         let mut lines = BufReader::new(r).lines();

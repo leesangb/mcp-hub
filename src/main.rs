@@ -1,15 +1,17 @@
+mod cli;
+mod daemon;
 mod gateway;
+mod tui;
 mod ui;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::env;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs;
+use std::io;
 use std::net::Shutdown;
-use std::os::unix::{fs::DirBuilderExt, net::UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 
 fn home() -> PathBuf {
     PathBuf::from(env::var_os("HOME").expect("HOME is required"))
@@ -19,9 +21,28 @@ fn directory() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join("Library/Application Support/MCP Hub"))
 }
+fn agent_entry() -> Result<Value> {
+    let mut entry = serde_json::json!({"command": env::current_exe()?, "args":["--stdio"]});
+    let dir = directory();
+    if dir != home().join("Library/Application Support/MCP Hub") {
+        entry["env"] = serde_json::json!({"MCP_HUB_HOME": dir});
+    }
+    Ok(entry)
+}
+const UPSTREAM_SOCKET: &str = "MCP_HUB_UPSTREAM_SOCKET";
+
 fn bridge() -> Result<()> {
-    let mut socket = UnixStream::connect(directory().join("agent.sock"))
-        .context("Open MCP Hub to connect the agent")?;
+    let endpoint = directory().join("agent.sock");
+    if let Some(parent) = env::var_os(UPSTREAM_SOCKET)
+        && endpoint
+            .canonicalize()
+            .is_ok_and(|path| path == PathBuf::from(parent))
+    {
+        bail!("Cannot connect an upstream process back to the same hub");
+    }
+    daemon::ensure_running()?;
+    let mut socket =
+        UnixStream::connect(endpoint).context("Could not connect to the MCP gateway")?;
     let mut input = socket.try_clone()?;
     std::thread::spawn(move || {
         let _ = io::copy(&mut io::stdin().lock(), &mut input);
@@ -29,70 +50,6 @@ fn bridge() -> Result<()> {
     });
     io::copy(&mut socket, &mut io::stdout().lock())?;
     Ok(())
-}
-
-struct Broker {
-    child: Child,
-    input: Option<ChildStdin>,
-    _lock: File,
-}
-impl Broker {
-    fn start() -> Result<(Self, async_channel::Receiver<String>)> {
-        let dir = directory();
-        DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("hub.lock"))?;
-        lock.try_lock().context("Another MCP Hub is running")?;
-        let exe = env::current_exe()?;
-        let mut paths: Vec<_> =
-            env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
-        paths.extend([
-            home().join(".volta/bin"),
-            home().join(".local/bin"),
-            home().join(".bun/bin"),
-            "/opt/homebrew/bin".into(),
-            "/usr/local/bin".into(),
-        ]);
-        let mut child = Command::new(exe)
-            .arg("--broker")
-            .env("PATH", env::join_paths(paths)?)
-            .env("MCP_HUB_HOME", &dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("Could not start the MCP gateway")?;
-        let input = child.stdin.take();
-        let output = child.stdout.take().unwrap();
-        let (tx, rx) = async_channel::unbounded();
-        std::thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                if tx.send_blocking(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Ok((
-            Self {
-                child,
-                input,
-                _lock: lock,
-            },
-            rx,
-        ))
-    }
-    fn send(&mut self, action: Value) -> Result<()> {
-        writeln!(self.input.as_mut().context("Gateway stopped")?, "{action}")?;
-        Ok(())
-    }
-}
-impl Drop for Broker {
-    fn drop(&mut self) {
-        drop(self.input.take());
-        let _ = self.child.wait();
-    }
 }
 
 fn login_path() -> PathBuf {
@@ -124,22 +81,33 @@ fn login_item(path: &Path, exe: &Path, enable: bool) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    match env::args().nth(1).as_deref() {
+    let arg = env::args().nth(1);
+    match arg.as_deref() {
         Some("--stdio") => bridge(),
-        Some("--broker") => tokio::runtime::Builder::new_multi_thread()
+        Some("--broker" | "--daemon") => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?
-            .block_on(gateway::run(directory())),
+            .block_on(gateway::run(
+                directory(),
+                arg.as_deref() == Some("--daemon"),
+            )),
         None => {
-            ui::run(false);
-            Ok(())
+            let invocation = env::args_os().next().unwrap_or_default();
+            match Path::new(&invocation).file_name().and_then(|n| n.to_str()) {
+                Some("mh") => cli::start_gateway(),
+                Some("mcp-tui") => tui::run(),
+                _ => {
+                    ui::run(false);
+                    Ok(())
+                }
+            }
         }
         Some("--background") => {
             ui::run(true);
             Ok(())
         }
-        _ => bail!("Usage: mcp-hub [--stdio | --background | --broker]"),
+        _ => cli::run(&env::args().skip(1).collect::<Vec<_>>()),
     }
 }
 
@@ -151,7 +119,7 @@ mod tests {
     fn login_item_starts_this_app_in_background_and_can_be_disabled() -> Result<()> {
         let dir = env::temp_dir().join(format!("mcp-hub-plist-{}", std::process::id()));
         let path = dir.join("local.mcp-hub.desktop.plist");
-        let exe = Path::new("/Applications/MCP Hub.app/Contents/MacOS/mcp-hub");
+        let exe = Path::new("/Applications/mcp-hub.app/Contents/MacOS/mcp-hub");
         login_item(&path, exe, true)?;
         let plist = plist::Value::from_file(&path)?;
         let keys = plist.as_dictionary().unwrap();

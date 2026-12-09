@@ -126,7 +126,7 @@ async fn route(State(st): State<Arc<Http>>, req: Request) -> Response {
         let (content, v) = if url.path() == "/mcp/server-card" {
             (
                 card,
-                json!({"$schema":"https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json","name":"local.mcp-hub/desktop","version":env!("CARGO_PKG_VERSION"),"description":"Local MCP Hub","remotes":(["http","sse"].map(|k|json!({"type":if k=="http"{"streamable-http"}else{"sse"},"url":format!("{}/{}",st.origin,if k=="http"{"mcp"}else{"sse"}),"headers":[{"name":"Authorization","isRequired":true,"isSecret":true}]}))) }),
+                json!({"$schema":"https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json","name":"local.mcp-hub/desktop","version":env!("CARGO_PKG_VERSION"),"description":"Local mcp-hub","remotes":(["http","sse"].map(|k|json!({"type":if k=="http"{"streamable-http"}else{"sse"},"url":format!("{}/{}",st.origin,if k=="http"{"mcp"}else{"sse"}),"headers":[{"name":"Authorization","isRequired":true,"isSecret":true}]}))) }),
             )
         } else {
             (
@@ -158,7 +158,7 @@ async fn route(State(st): State<Arc<Http>>, req: Request) -> Response {
         let mut r = empty(401);
         r.headers_mut().insert(
             "www-authenticate",
-            "Bearer realm=\"MCP Hub\"".parse().unwrap(),
+            "Bearer realm=\"mcp-hub\"".parse().unwrap(),
         );
         return r;
     }
