@@ -5,7 +5,6 @@ import { once } from 'node:events';
 import {
   mkdtempSync,
   rmSync,
-  readdirSync,
   statSync,
   readFileSync,
   writeFileSync,
@@ -170,11 +169,13 @@ test(
         [{ type: 'text', text: 'authorized' }],
       );
       await remote.close();
-      const [file] = readdirSync(dir + '/oauth');
-      assert.equal(statSync(dir + '/oauth/' + file).mode & 0o777, 0o600);
-      const cachePath = dir + '/oauth/' + file;
+      const cachePath = dir + '/credentials.json';
+      assert.equal(statSync(cachePath).mode & 0o777, 0o600);
       const cached = JSON.parse(readFileSync(cachePath, 'utf8'));
-      delete cached.tokens.resource;
+      const [remoteKey] = Object.keys(cached);
+      assert.match(remoteKey, /^remote:[a-f0-9]{64}$/);
+      delete cached[remoteKey].tokens.resource;
+      cached.other = { tokens: { access_token: 'other-test-token' } };
       writeFileSync(cachePath, JSON.stringify(cached));
       remote = new NativeHub('remote', entry, { directory: dir, open });
       access = 'renewed-token';
@@ -182,6 +183,9 @@ test(
       assert.equal(remote.status, 'Connected', remote.failure?.stack);
       assert.equal(browserVisits, 1);
       assert.equal(refreshes, 1);
+      const refreshed = JSON.parse(readFileSync(cachePath, 'utf8'));
+      assert.equal(refreshed[remoteKey].tokens.access_token, access);
+      assert.deepEqual(refreshed.other, cached.other);
       await remote.close();
       process.env.HUB_TEST_RESOURCE = 'different-resource';
       remote = new NativeHub('remote', entry, { directory: dir, open });

@@ -16,15 +16,18 @@ use std::path::{Path, PathBuf};
 fn home() -> PathBuf {
     PathBuf::from(env::var_os("HOME").expect("HOME is required"))
 }
+fn default_directory() -> PathBuf {
+    home().join(".mcp-hub")
+}
 fn directory() -> PathBuf {
     env::var_os("MCP_HUB_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| home().join("Library/Application Support/MCP Hub"))
+        .unwrap_or_else(default_directory)
 }
 fn agent_entry() -> Result<Value> {
     let mut entry = serde_json::json!({"command": env::current_exe()?, "args":["--stdio"]});
     let dir = directory();
-    if dir != home().join("Library/Application Support/MCP Hub") {
+    if dir != default_directory() {
         entry["env"] = serde_json::json!({"MCP_HUB_HOME": dir});
     }
     Ok(entry)

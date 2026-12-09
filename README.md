@@ -18,7 +18,7 @@ mh tui      # Open the terminal UI
 mh status   # Show server health and enabled tool counts
 ```
 
-In the app, open **Import Servers** to bring in existing servers. Under **Harnesses**, choose **Install Hub** for each agent you use. The app and TUI share the same background service.
+In the app, open **Import Servers** to bring in existing servers. Under **Harnesses**, choose **Install Hub** for each agent you use. The app and TUI share the same background service. Server settings live in `~/.mcp-hub/config.json` and OAuth credentials in `~/.mcp-hub/credentials.json`.
 
 ## Migration prompt
 
@@ -31,7 +31,7 @@ Migrate my existing MCP servers to MCP Hub.
    already in the hub. If this project has a .mcp.json, inspect it with
    mh import --file .mcp.json. Ask before sharing project-only servers with other agents.
 2. Copy each server with mh import "<name>" --file "<source path>". The default
-   destination is the mcpServers object in ~/Library/Application Support/MCP Hub/config.json.
+   destination is the mcpServers object in ~/.mcp-hub/config.json.
    Skip the hub itself, use --as if the same name refers to different settings,
    and keep credentials out of your output.
 3. Run mh to start the broker and mh status to check connectivity. Back up each

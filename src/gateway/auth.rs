@@ -1,20 +1,19 @@
+mod credentials;
+use self::credentials::Credentials;
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64},
 };
-use p256::{
-    ecdsa::{Signature, SigningKey, signature::Signer},
-    pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding},
-};
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use reqwest::{Client, Method, Response, header::HeaderMap};
 use rmcp::transport::auth::{
     AuthorizationManager, InMemoryStateStore, OAuthClientConfig, StateStore,
 };
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -54,7 +53,7 @@ struct Proof {
 }
 pub struct Auth {
     entry: V,
-    path: PathBuf,
+    credentials: Credentials,
     state: Mutex<State>,
     proof_state: std::sync::Mutex<Proof>,
     pub interactive: AtomicBool,
@@ -81,19 +80,21 @@ impl Auth {
         if extra.iter().any(|k| !e[k].is_null()) {
             id.extend(extra.iter().map(|k| e[k].clone()));
         }
-        let path = dir.join("oauth").join(format!(
-            "{}{}.json",
-            hash(&json!(id).to_string()),
-            if e["dpop"] == true { ".dpop" } else { "" }
-        ));
-        let saved = if e["auth"] == "oauth" && path.exists() {
-            serde_json::from_slice(&std::fs::read(&path)?)?
+        if e["dpop"] == true {
+            id.push(json!("dpop"));
+        }
+        let credentials = Credentials {
+            path: dir.join("credentials.json"),
+            id: format!("{name}:{}", hash(&json!(id).to_string())),
+        };
+        let saved = if e["auth"] == "oauth" {
+            credentials.load()?
         } else {
             json!({})
         };
         Ok(Self {
             entry,
-            path,
+            credentials,
             state: Mutex::new(State {
                 saved,
                 challenge: None,
@@ -104,15 +105,7 @@ impl Auth {
     }
     fn jwk(&self, s: &mut Proof) -> Result<V> {
         if s.key.is_none() {
-            let p = self.path.with_added_extension("pem");
-            let key = if p.exists() {
-                SigningKey::from_pkcs8_pem(&std::fs::read_to_string(&p)?)?
-            } else {
-                let k = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
-                config::write_private(&p, k.to_pkcs8_pem(LineEnding::LF)?.as_bytes())?;
-                k
-            };
-            s.key = Some(key);
+            s.key = Some(self.credentials.proof_key()?);
         }
         let q = s
             .key
@@ -369,7 +362,7 @@ impl Auth {
                 val(&registration, "client_id")?;
                 registration["issuer"] = json!(issuer);
                 s.saved["client"] = registration.clone();
-                config::write_json(&self.path, &s.saved)?;
+                self.credentials.save_session(&s.saved)?;
             }
         }
         let id = registration["client_id"].as_str().unwrap_or("");
@@ -582,7 +575,7 @@ impl Auth {
                     s.saved.as_object_mut().unwrap().shift_remove("client");
                 }
                 s.saved.as_object_mut().unwrap().shift_remove("tokens");
-                config::write_json(&self.path, &s.saved)?;
+                self.credentials.save_session(&s.saved)?;
                 bail!("Sign in required")
             }
             bail!("Token endpoint returned HTTP {status}")
@@ -603,7 +596,7 @@ impl Auth {
         }
         s.saved["tokens"] = tokens;
         if browser {
-            config::write_json(&self.path, &s.saved)?;
+            self.credentials.save_session(&s.saved)?;
         }
         Ok(())
     }

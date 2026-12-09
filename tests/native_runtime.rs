@@ -331,6 +331,12 @@ fn cli_import_selects_one_source_and_preserves_client_settings() -> Result<()> {
     let home = PathBuf::from("/tmp").join(format!("hub-import-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir_all(home.join(".cursor"))?;
     fs::create_dir_all(home.join(".codex"))?;
+    let old_profile = home.join("Library/Application Support/MCP Hub");
+    fs::create_dir_all(&old_profile)?;
+    fs::write(
+        old_profile.join("config.json"),
+        r#"{"mcpServers":{"legacy":{"command":"true"}}}"#,
+    )?;
     let cursor = r#"{"mcpServers":{"docs":{"command":"/usr/bin/true"},"hub":{"command":"mcp-hub","args":["--stdio"]}}}"#;
     let codex = "[mcp_servers.docs]\nurl = 'https://example.test/mcp'\nhttp_headers = { Authorization = 'fixture-secret' }";
     fs::write(home.join(".cursor/mcp.json"), cursor)?;
@@ -340,7 +346,6 @@ fn cli_import_selects_one_source_and_preserves_client_settings() -> Result<()> {
             .args(args)
             .env_clear()
             .env("HOME", &home)
-            .env("MCP_HUB_HOME", home.join("hub"))
             .current_dir(&home)
             .output()
     };
@@ -353,7 +358,7 @@ fn cli_import_selects_one_source_and_preserves_client_settings() -> Result<()> {
     assert!(!listed.contains("fixture-secret"));
     assert!(!listed.contains("hub\tCursor"));
     assert!(!cli(&["import", "docs"])?.status.success());
-    assert!(!home.join("hub/config.json").exists());
+    assert!(!home.join(".mcp-hub/config.json").exists());
     assert!(
         cli(&["import", "docs", "--source", "Codex"])?
             .status
@@ -376,7 +381,8 @@ fn cli_import_selects_one_source_and_preserves_client_settings() -> Result<()> {
         .status
         .success()
     );
-    let config: Value = serde_json::from_slice(&fs::read(home.join("hub/config.json"))?)?;
+    let config: Value = serde_json::from_slice(&fs::read(home.join(".mcp-hub/config.json"))?)?;
+    assert!(config["mcpServers"].get("legacy").is_none());
     assert_eq!(
         config["mcpServers"]["docs"]["headers"]["Authorization"],
         "fixture-secret"
