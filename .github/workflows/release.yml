@@ -41,11 +41,11 @@ jobs:
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          export HOME="$(mktemp -d)"
+          test_home=$(mktemp -d /tmp/mh-install.XXXXXXXX)
           assets="dist/releases/$TAG"
-          /bin/sh "$assets/install.sh" "$assets/MCP-Hub-macOS-arm64.dmg"
-          "$HOME/.local/bin/mh" status
-          test "$(plutil -extract CFBundleShortVersionString raw "$HOME/Applications/mcp-hub.app/Contents/Info.plist")" = "${TAG#v}"
+          HOME="$test_home" /bin/sh "$assets/install.sh" "$assets/MCP-Hub-macOS-arm64.dmg"
+          HOME="$test_home" "$test_home/.local/bin/mh" status
+          test "$(plutil -extract CFBundleShortVersionString raw "$test_home/Applications/mcp-hub.app/Contents/Info.plist")" = "${TAG#v}"
       - name: Save release files
         if: github.event_name == 'push' && github.ref_type == 'tag'
         uses: actions/upload-artifact@v4
