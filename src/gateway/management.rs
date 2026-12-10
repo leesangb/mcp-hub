@@ -219,7 +219,8 @@ pub(super) async fn handle(hub: &Arc<Hub>, call: Call) {
 
 fn offline(dir: &Path, request: Request) -> Result<V> {
     let path = dir.join("config.json");
-    let mut cfg = if path.try_exists()? {
+    let exists = path.try_exists()?;
+    let mut cfg = if exists {
         config::load(dir)?
     } else {
         json!({"mcpServers":{}})
@@ -229,8 +230,9 @@ fn offline(dir: &Path, request: Request) -> Result<V> {
         Request::Manage(_) => bail!("Open mcp-hub.app to apply this change"),
         Request::Harnesses => Ok(json!(super::clients::reports(dir))),
         Request::Add { name, entry } => {
+            let previous = exists.then(|| cfg.clone());
             config::add_server(&mut cfg, &name, &entry)?;
-            config::write_json(&path, &cfg)?;
+            config::jsonc::save(dir, previous.as_ref(), &cfg)?;
             Ok(json!({"name":name}))
         }
         Request::TestTool { .. } => bail!("Start the gateway with mh to test a tool"),

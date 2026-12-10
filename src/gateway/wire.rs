@@ -421,8 +421,14 @@ impl Peer {
             let mut actual = e.clone();
             actual["url"] = json!(url.as_str());
             config::validate("server", &actual)?;
+            let client = http_client_builder();
+            let client = if actual["allowPrivateHttp"] == true {
+                client.no_proxy()
+            } else {
+                client
+            };
             Channel::Http(Remote {
-                client: http_client()?,
+                client: client.build()?,
                 url,
                 legacy_sse: e["type"] == "sse",
                 session: Mutex::new(None),
@@ -771,11 +777,10 @@ pub fn frame_result(mut f: V) -> Rpc {
 pub fn rpc_anyhow(e: V) -> anyhow::Error {
     anyhow::anyhow!("{}", e["message"].as_str().unwrap_or("Upstream error"))
 }
-pub fn http_client() -> Result<Client> {
-    Ok(Client::builder()
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .build()?)
 }
 static CHILDREN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub async fn wait_children() {

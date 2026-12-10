@@ -1,6 +1,7 @@
+use super::config::jsonc::{cst_value, unique_key};
 use super::{V, config, json};
 use anyhow::{Context, Result, bail, ensure};
-use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
+use jsonc_parser::cst::CstRootNode;
 use std::{
     env, fs,
     io::ErrorKind,
@@ -100,6 +101,13 @@ pub fn keys(client: &str, doc: &V) -> &'static [&'static str] {
     }
 }
 
+fn client_json_options() -> jsonc_parser::ParseOptions {
+    jsonc_parser::ParseOptions {
+        allow_loose_object_property_names: true,
+        ..config::jsonc::OPTIONS
+    }
+}
+
 pub fn parse(text: &str, toml: bool) -> Result<V> {
     if toml {
         serde_json::to_value(
@@ -107,7 +115,7 @@ pub fn parse(text: &str, toml: bool) -> Result<V> {
         )
         .context("Invalid TOML configuration")
     } else {
-        jsonc_parser::parse_to_serde_value(text, &Default::default())
+        jsonc_parser::parse_to_serde_value::<Option<V>>(text, &client_json_options())
             .map_err(|_| anyhow::anyhow!("Invalid JSON configuration"))?
             .context("Empty configuration")
     }
@@ -128,33 +136,6 @@ fn hub_entry(client: &str) -> Result<V> {
     Ok(entry)
 }
 
-fn cst_value(v: &V) -> CstInputValue {
-    match v {
-        V::String(s) => s.clone().into(),
-        V::Array(items) => CstInputValue::Array(items.iter().map(cst_value).collect()),
-        V::Object(map) => {
-            CstInputValue::Object(map.iter().map(|(k, v)| (k.clone(), cst_value(v))).collect())
-        }
-        _ => unreachable!("Hub registration contains only strings, arrays and objects"),
-    }
-}
-
-fn unique_key(obj: &CstObject, key: &str) -> Result<()> {
-    ensure!(
-        obj.properties()
-            .iter()
-            .filter(|p| p
-                .name()
-                .and_then(|name| name.decoded_value().ok())
-                .as_deref()
-                == Some(key))
-            .count()
-            <= 1,
-        "Duplicate configuration key: {key}"
-    );
-    Ok(())
-}
-
 fn edit_json(
     text: &str,
     keys: &[&str],
@@ -162,7 +143,7 @@ fn edit_json(
     remove: Option<&str>,
 ) -> Result<String> {
     let root =
-        CstRootNode::parse(text, &Default::default()).context("Invalid JSON configuration")?;
+        CstRootNode::parse(text, &client_json_options()).context("Invalid JSON configuration")?;
     let mut obj = root
         .object_value()
         .context("Expected a configuration object")?;

@@ -3,7 +3,8 @@ use futures_util::StreamExt;
 use url::Url;
 const CARD: &str = "application/mcp-server-card+json";
 async fn document(url: Url, accept: &str) -> Result<V> {
-    let mut body = wire::http_client()?
+    let mut body = wire::http_client_builder()
+        .build()?
         .get(url)
         .timeout(Duration::from_secs(10))
         .header("accept", format!("{accept}, application/json"))

@@ -165,6 +165,8 @@
 "Invalid stdio options" = "stdio 옵션이 올바르지 않습니다.";
 "Invalid resource URL" = "리소스 URL이 올바르지 않습니다.";
 "Invalid transport" = "전송 방식이 올바르지 않습니다.";
+"allowPrivateHttp requires a private IP over HTTP" = "allowPrivateHttp는 사설 IP의 HTTP 주소에서만 사용할 수 있습니다.";
+"OAuth requires HTTPS or loopback" = "OAuth에는 HTTPS 또는 루프백 주소가 필요합니다.";
 "Credentials require HTTPS or loopback" = "인증 정보를 사용하려면 HTTPS 또는 루프백 주소가 필요합니다.";
 "OAuth owns the authorization headers" = "OAuth를 사용하면 인증 헤더가 자동으로 설정됩니다.";
 "Missing client credentials" = "클라이언트 인증 정보가 없습니다.";

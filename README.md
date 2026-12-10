@@ -22,6 +22,22 @@ In the app, open **Import Servers** to bring in existing servers. Under **Harnes
 
 When upgrading from 0.3.x, re-import your servers and sign in again. Version 0.4 starts with a fresh default profile.
 
+`config.json` accepts JSONC comments and trailing commas. For a trusted private IP, you can also enable headers over plain HTTP per server:
+
+```jsonc
+{
+  "mcpServers": {
+    "internal": {
+      "url": "http://10.0.0.10:9849/mcp",
+      "allowPrivateHttp": true, // The token travels unencrypted on this network.
+      "bearerTokenEnv": "INTERNAL_MCP_TOKEN",
+    },
+  },
+}
+```
+
+Set the token in the broker’s environment. Private HTTP accepts RFC 1918 IPv4 or IPv6 ULA literals. OAuth still requires HTTPS or loopback.
+
 ## Migration prompt
 
 Copy this prompt into an agent that can access your local MCP settings.

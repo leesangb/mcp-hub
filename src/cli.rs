@@ -19,7 +19,7 @@ const HELP: &str = "mh · MCP Hub
   mh add NAME -- COMMAND [ARGS…]   Register a stdio server from this directory
   mh add NAME --url URL            Register a streamable HTTP server
   mh add NAME --sse URL            Register a legacy SSE server
-  mh add NAME --config FILE        Read a hub server JSON object (- for stdin)
+  mh add NAME --config FILE        Read a hub server JSONC object (- for stdin)
   mh import [NAME] [--file FILE]   List candidates, or copy NAME into the hub
             [--source SOURCE] [--as NEW_NAME]
   mh install-cli                   Link mh into ~/.local/bin";
@@ -162,7 +162,9 @@ fn entry(args: &[String]) -> Result<Value> {
             let mut data = Vec::new();
             (&mut src).take(1024 * 1024 + 1).read_to_end(&mut data)?;
             ensure!(data.len() <= 1024 * 1024, "Server JSON exceeds 1 MiB");
-            serde_json::from_slice(&data).context("Expected a server JSON object")
+            crate::gateway::parse_settings(
+                std::str::from_utf8(&data).context("Expected UTF-8 server settings")?,
+            )
         }
         _ => bail!("Expected -- COMMAND [ARGS…], --url URL, --sse URL or --config FILE"),
     }

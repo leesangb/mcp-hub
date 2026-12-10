@@ -1,3 +1,4 @@
+pub(super) mod jsonc;
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
@@ -143,7 +144,9 @@ pub fn validate(name: &str, e: &V) -> Result<()> {
                 v.as_object().is_some_and(|m| m.values().all(V::is_string)),
                 "Expected string map for {k}"
             ),
-            "enabled" | "dpop" => ensure!(v.is_boolean(), "Expected boolean for {k}"),
+            "enabled" | "dpop" | "allowPrivateHttp" => {
+                ensure!(v.is_boolean(), "Expected boolean for {k}")
+            }
             "startup_timeout_sec" | "tool_timeout_sec" => ensure!(
                 v.as_f64().is_some_and(|n| n > 0.0 && n <= 86400.0),
                 "Invalid timeout"
@@ -184,7 +187,12 @@ pub fn validate(name: &str, e: &V) -> Result<()> {
         command.is_some() ^ e["url"].is_string(),
         "Set one command or URL"
     );
+    let allow_private_http = e["allowPrivateHttp"] == true;
     if let Some(cmd) = command {
+        ensure!(
+            !allow_private_http,
+            "allowPrivateHttp requires a private IP over HTTP"
+        );
         ensure!(
             !hub_executable(cmd, e),
             "Cannot register the hub as an upstream"
@@ -209,12 +217,27 @@ pub fn validate(name: &str, e: &V) -> Result<()> {
             ),
             "Invalid transport"
         );
+        if allow_private_http {
+            let private_ip = match u.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_private(),
+                Some(url::Host::Ipv6(ip)) => ip.is_unique_local(),
+                _ => false,
+            };
+            ensure!(
+                u.scheme() == "http" && private_ip,
+                "allowPrivateHttp requires a private IP over HTTP"
+            );
+            ensure!(e["auth"].is_null(), "OAuth requires HTTPS or loopback");
+        }
         if e["auth"].is_string()
             || e["bearerTokenEnv"].is_string()
             || !obj(&e["headers"]).is_empty()
             || !obj(&e["envHeaders"]).is_empty()
         {
-            ensure!(secure(&u), "Credentials require HTTPS or loopback");
+            ensure!(
+                secure(&u) || allow_private_http,
+                "Credentials require HTTPS or loopback"
+            );
         }
     }
     if let Some(mode) = e["auth"].as_str() {
@@ -293,7 +316,7 @@ pub fn validate(name: &str, e: &V) -> Result<()> {
 }
 pub fn load(dir: &Path) -> Result<V> {
     let path = dir.join("config.json");
-    let cfg: V = serde_json::from_slice(&fs::read(path)?)?;
+    let cfg = jsonc::parse(&fs::read_to_string(path)?)?;
     for (name, e) in cfg["mcpServers"]
         .as_object()
         .context("Missing mcpServers")?
@@ -579,6 +602,35 @@ pub fn discover_file(selected: Option<&Path>) -> (Vec<V>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_http_headers_require_an_explicit_private_ip_opt_in() {
+        let mut entry = json!({"url":"http://192.168.1.10:9849/mcp","headers":{"Authorization":"Bearer fixture"}});
+        assert!(validate("internal", &entry).is_err());
+        entry["allowPrivateHttp"] = json!(true);
+        for url in [
+            "http://192.168.1.10:9849/mcp",
+            "http://10.1.2.3/mcp",
+            "http://172.31.0.1/mcp",
+            "http://[fd00::1]/mcp",
+        ] {
+            entry["url"] = json!(url);
+            assert!(validate("internal", &entry).is_ok(), "{url}");
+        }
+        for url in [
+            "http://203.0.113.1/mcp",
+            "http://example.com/mcp",
+            "http://169.254.169.254/mcp",
+            "http://172.32.0.1/mcp",
+        ] {
+            entry["url"] = json!(url);
+            assert!(validate("internal", &entry).is_err(), "{url}");
+        }
+        entry["url"] = json!("http://10.0.0.1/mcp");
+        entry["headers"] = json!({});
+        entry["auth"] = json!("oauth");
+        assert!(validate("internal", &entry).is_err());
+    }
 
     #[test]
     fn upstream_validation_rejects_the_hubs_own_transports() -> Result<()> {

@@ -1,6 +1,6 @@
 mod clients;
 mod config;
-pub(crate) use config::write_private;
+pub(crate) use config::{jsonc::parse as parse_settings, write_private};
 mod desktop;
 pub(crate) mod management;
 mod names;
@@ -699,7 +699,8 @@ impl Hub {
             });
             return Ok(());
         }
-        let mut cfg = config::load(&self.dir)?;
+        let previous = config::load(&self.dir)?;
+        let mut cfg = previous.clone();
         let name = a["name"].as_str().unwrap_or("");
         match op {
             "refresh" | "authorize" => {
@@ -712,7 +713,7 @@ impl Hub {
                     if e["auth"].is_null() {
                         e["auth"] = json!("oauth");
                         config::validate(name, e)?;
-                        config::write_json(&self.dir.join("config.json"), &cfg)?;
+                        config::jsonc::save(&self.dir, Some(&previous), &cfg)?;
                     }
                 }
                 self.sync();
@@ -813,8 +814,9 @@ impl Hub {
                                     "A different server or tool policy is registered under this name"
                                 );
                             } else {
+                                let previous = latest.clone();
                                 latest["mcpServers"][name] = candidate["entry"].clone();
-                                config::write_json(&self.dir.join("config.json"), &latest)?;
+                                config::jsonc::save(&self.dir, Some(&previous), &latest)?;
                             }
                             Ok(())
                         },
@@ -834,7 +836,7 @@ impl Hub {
                 }
                 ensure!(existing.is_none(), "Server already registered");
                 cfg["mcpServers"][name] = candidate["entry"].clone();
-                config::write_json(&self.dir.join("config.json"), &cfg)?;
+                config::jsonc::save(&self.dir, Some(&previous), &cfg)?;
                 self.sync();
                 ui_message(&json!({"importedAs":name}))?;
                 return Ok(());
@@ -883,7 +885,7 @@ impl Hub {
             }
             _ => bail!("Unknown action"),
         }
-        config::write_json(&self.dir.join("config.json"), &cfg)?;
+        config::jsonc::save(&self.dir, Some(&previous), &cfg)?;
         self.sync();
         Ok(())
     }
@@ -928,7 +930,7 @@ pub async fn run(dir: PathBuf, daemon: bool) -> Result<()> {
     let (control_tx, mut calls) = tokio::sync::mpsc::channel(32);
     let listener = bind_socket(&path)?;
     if !dir.join("config.json").exists() {
-        config::write_json(&dir.join("config.json"), &json!({"mcpServers":{}}))?;
+        config::jsonc::save(&dir, None, &json!({"mcpServers":{}}))?;
     }
     let h = Arc::new(Hub {
         handles: Handles::open(&dir)?,
