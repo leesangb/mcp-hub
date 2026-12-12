@@ -1,6 +1,8 @@
 mod clients;
 mod config;
-pub(crate) use config::{jsonc::parse as parse_settings, write_private};
+pub(crate) use config::{
+    jsonc::parse as parse_settings, load as read_config, validate as validate_server, write_private,
+};
 mod desktop;
 pub(crate) mod management;
 mod names;
@@ -674,6 +676,7 @@ impl Hub {
                     })
                     .await
                     .map_err(anyhow::Error::from)
+                    .and_then(|found| found)
                 };
                 if !hub.stop.is_cancelled()
                     && hub.discovery_id.load(Ordering::Acquire) == generation

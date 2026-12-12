@@ -27,16 +27,63 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 type Reply = std::result::Result<V, String>;
 
 pub(crate) fn import_candidates(dir: &Path, file: Option<&str>) -> Result<(Vec<V>, Vec<String>)> {
-    let file = file.map(std::path::absolute).transpose()?;
-    if let Some(file) = &file {
-        ensure!(file.is_file(), "Expected an existing configuration file");
+    let stdin = file == Some("-");
+    let file = file
+        .filter(|f| *f != "-")
+        .map(std::path::absolute)
+        .transpose()?;
+    if let Some(path) = &file {
+        let kind =
+            fs::metadata(path).with_context(|| format!("Could not read {}", path.display()))?;
+        ensure!(
+            kind.is_file(),
+            "Expected a regular configuration file: {}",
+            path.display()
+        );
     }
     let cfg = if dir.join("config.json").try_exists()? {
         config::load(dir)?
     } else {
         V::Null
     };
-    let (mut candidates, warnings) = config::discover_file(file.as_deref());
+    let (mut candidates, warnings) = if stdin {
+        use std::io::{IsTerminal, Read};
+        ensure!(
+            !io::stdin().is_terminal(),
+            "Pipe a client configuration to stdin or supply --file FILE"
+        );
+        let mut data = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_REQUEST + 1)
+            .read_to_end(&mut data)?;
+        ensure!(
+            data.len() as u64 <= MAX_REQUEST,
+            "Client configuration exceeds 1 MiB"
+        );
+        let text = std::str::from_utf8(&data).context("Expected UTF-8 client configuration")?;
+        let doc = super::clients::parse(text, !text.trim_start().starts_with(['{', '/']))?;
+        let client = if doc.get("mcp_servers").is_some() {
+            Some("Codex")
+        } else if doc.get("mcp").is_some() {
+            Some("OpenCode")
+        } else {
+            None
+        };
+        let (mut rows, notes) = config::candidates_from_document(
+            &std::env::current_dir()?.join("-"),
+            "stdin",
+            client,
+            &doc,
+        )?;
+        for r in &mut rows {
+            r["path"] = json!("-");
+            r["client"] = V::Null;
+        }
+        (rows, notes)
+    } else {
+        config::discover_file(file.as_deref())?
+    };
     candidates
         .retain(|c| !config::points_to_http_hub(&c["entry"], cfg["agentHttp"]["port"].as_u64()));
     Ok((candidates, warnings))
@@ -188,10 +235,12 @@ pub(super) async fn handle(hub: &Arc<Hub>, call: Call) {
             let previous = hub.previous.lock().unwrap();
             let snapshot = &previous.0;
             if snapshot["error"].as_str().is_some_and(|e| !e.is_empty()) {
-                Err(anyhow::anyhow!(
-                    "Invalid hub configuration: {}",
-                    hub.dir.join("config.json").display()
-                ))
+                Err(config::load(&hub.dir).err().unwrap_or_else(|| {
+                    anyhow::anyhow!(
+                        "Invalid hub configuration: {}",
+                        hub.dir.join("config.json").display()
+                    )
+                }))
             } else {
                 let servers: Vec<_> = arr(&snapshot["servers"]).iter().map(|s| {
                     let mut row = json!({"name":s["name"],"enabled":s["enabled"],"transport":s["transport"],"status":s["status"],"lastChecked":s["checked"],"enabledTools":null,"totalTools":null});
@@ -316,7 +365,16 @@ pub(crate) fn execute(dir: &Path, request: Request) -> Result<V> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return offline(dir, request),
                 Err(e) => return Err(e.into()),
             },
-            Request::Add { .. } => {
+            Request::Add { name, entry } => {
+                if !lock_path.try_exists()? {
+                    let path = dir.join("config.json");
+                    let mut cfg = if path.try_exists()? {
+                        config::load(dir)?
+                    } else {
+                        json!({"mcpServers":{}})
+                    };
+                    config::add_server(&mut cfg, name, entry)?;
+                }
                 fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)

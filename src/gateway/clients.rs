@@ -110,13 +110,25 @@ fn client_json_options() -> jsonc_parser::ParseOptions {
 
 pub fn parse(text: &str, toml: bool) -> Result<V> {
     if toml {
-        serde_json::to_value(
-            toml::from_str::<toml::Value>(text).context("Invalid TOML configuration")?,
-        )
+        serde_json::to_value(toml::from_str::<toml::Value>(text).map_err(|e| {
+            let offset = e.span().map(|s| s.start).unwrap_or(0);
+            let prefix = text.get(..offset).unwrap_or("");
+            anyhow::anyhow!(
+                "Invalid TOML at line {}, column {}",
+                prefix.bytes().filter(|b| *b == b'\n').count() + 1,
+                prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1
+            )
+        })?)
         .context("Invalid TOML configuration")
     } else {
         jsonc_parser::parse_to_serde_value::<Option<V>>(text, &client_json_options())
-            .map_err(|_| anyhow::anyhow!("Invalid JSON configuration"))?
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid JSON at line {}, column {}",
+                    e.line_display(),
+                    e.column_display()
+                )
+            })?
             .context("Empty configuration")
     }
 }

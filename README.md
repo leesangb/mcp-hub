@@ -18,6 +18,8 @@ mh tui      # Open the terminal UI
 mh status   # Show server health and enabled tool counts
 ```
 
+For scripting, see the [CLI reference and 0.5 migration notes](docs/cli.md).
+
 In the app, open **Import Servers** to bring in existing servers. Under **Harnesses**, choose **Install Hub** for each agent you use. The app and TUI share the same background service. Server settings live in `~/.mcp-hub/config.json` and OAuth credentials in `~/.mcp-hub/credentials.json`.
 
 When upgrading from 0.3.x, re-import your servers and sign in again. Version 0.4 starts with a fresh default profile.
