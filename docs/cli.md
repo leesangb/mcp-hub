@@ -38,7 +38,7 @@ mh cli completion zsh
 
 Machine help lists arguments, options, examples and top-level result fields. The import reference also includes the result fields for a named import. To enable completions, load the generated script using your shell's usual completion setup.
 
-## Moving scripts from 0.5 to 1.0
+## Moving scripts from 0.5 to 0.6
 
 The existing `mh list`, `mh add`, `mh import`, `mh status`, and `mh stop` invocations still work. The list and import shortcuts retain their original unbounded default. `mh status --json` retains the `running` boolean and `servers` array. Existing profiles and agent registrations carry over.
 
