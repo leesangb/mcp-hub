@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     ffi::{CStr, c_char},
-    io::{self, IsTerminal},
+    io,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -253,9 +253,6 @@ impl App {
     fn key(&mut self, key: KeyEvent) -> bool {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == Char('c') {
-            return true;
-        }
         if let Some(mut menu) = self.menu.take() {
             let close = match menu.key(key, self) {
                 Ok(close) => close,
@@ -428,7 +425,7 @@ impl App {
                         "Disabled" => "○",
                         _ => "·",
                     };
-                    format!("{marker} {}", plain(&s.name))
+                    format!("{marker} {}", crate::cli::output::printable(&s.name))
                 })
                 .collect();
             selection(
@@ -444,7 +441,13 @@ impl App {
                 .server()
                 .into_iter()
                 .flat_map(|s| &s.tools)
-                .map(|t| format!("{} {}", if t.enabled { "●" } else { "○" }, plain(&t.name)))
+                .map(|t| {
+                    format!(
+                        "{} {}",
+                        if t.enabled { "●" } else { "○" },
+                        crate::cli::output::printable(&t.name)
+                    )
+                })
                 .collect();
             selection(
                 f,
@@ -457,7 +460,7 @@ impl App {
             );
             let mut lines = Vec::new();
             if let Some(server) = self.server() {
-                lines.push(Line::from(plain(&server.name)).bold());
+                lines.push(Line::from(crate::cli::output::printable(&server.name)).bold());
                 let counts = server
                     .total_tools
                     .map(|n| {
@@ -536,8 +539,12 @@ impl App {
         } else {
             let target = format!(
                 "{} / {}",
-                self.server().map(|s| plain(&s.name)).unwrap_or_default(),
-                self.tool().map(|t| plain(&t.name)).unwrap_or_default()
+                self.server()
+                    .map(|s| crate::cli::output::printable(&s.name))
+                    .unwrap_or_default(),
+                self.tool()
+                    .map(|t| crate::cli::output::printable(&t.name))
+                    .unwrap_or_default()
             );
             let [label, area] = Layout::vertical([Length(1), Min(0)]).areas(body);
             f.render_widget(Paragraph::new(target).bold(), label);
@@ -655,10 +662,6 @@ fn selection(
 }
 
 pub fn run() -> Result<()> {
-    ensure!(
-        io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "mh tui requires an interactive terminal"
-    );
     crate::daemon::ensure_running()?;
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let (tx, rx) = mpsc::channel();
@@ -707,6 +710,19 @@ pub fn run() -> Result<()> {
             }
             match event::read()? {
                 Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+                        let message = if app.page == Page::Waiting {
+                            "Canceled waiting. The tool call may continue."
+                        } else {
+                            "Canceled."
+                        };
+                        return Err(crate::cli::output::Failure(
+                            "canceled",
+                            130,
+                            message.to_owned(),
+                        )
+                        .into());
+                    }
                     if app.key(k) {
                         break;
                     }

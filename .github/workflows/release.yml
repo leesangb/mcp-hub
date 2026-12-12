@@ -35,6 +35,23 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Test
         run: TMPDIR=/tmp cargo test --locked
+      - name: Measure warm CLI startup
+        run: |
+          python3 - <<'PYTHON'
+          import statistics, subprocess, time
+          for args in (["--help"], ["--version"]):
+              command = ["target/debug/mcp-hub", *args]
+              subprocess.run(command, stdout=subprocess.DEVNULL, check=True)
+              measurements = []
+              for _ in range(5):
+                  started = time.perf_counter()
+                  subprocess.run(command, stdout=subprocess.DEVNULL, check=True)
+                  measurements.append((time.perf_counter() - started) * 1000)
+              median = statistics.median(measurements)
+              print(f"mh {args[0]}: {median:.1f} ms (median of five warm runs)")
+              if median > 200:
+                  raise SystemExit("Warm startup exceeded 200 ms")
+          PYTHON
       - name: Build and verify DMG
         run: ./scripts/dmg.sh --release
       - name: Test release installer
@@ -83,7 +100,7 @@ jobs:
           else
             gh release create "$TAG" --verify-tag --draft --generate-notes \
               --title "MCP Hub ${TAG#v}" \
-              --notes "Apple Silicon macOS build with an ad hoc signature. macOS may request first-launch approval."
+              --notes "Apple Silicon macOS build with an ad hoc signature. macOS may request first-launch approval. CLI changes and migration: https://github.com/${GH_REPO}/blob/${TAG}/docs/cli.md"
           fi
           gh release upload "$TAG" MCP-Hub-macOS-arm64.dmg install.sh --clobber
           gh release edit "$TAG" --draft=false

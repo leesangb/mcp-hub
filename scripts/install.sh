@@ -54,7 +54,9 @@ install_mcp_hub() {
         /bin/rm -rf "$tmp"
     }
     trap cleanup EXIT
-    trap 'exit 1' HUP INT TERM
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     case "$image" in
         https://*)
             [ -n "${release_sha256:-}" ] || fail "Use the release installer for an HTTPS download."

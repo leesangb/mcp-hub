@@ -42,7 +42,19 @@ impl Service {
             .truncate(false)
             .mode(0o600)
             .open(dir.join("lifecycle.lock"))?;
-        lock.lock()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(40))
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    bail!("Timed out waiting for another gateway lifecycle operation")
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
         let digest = ring::digest::digest(&ring::digest::SHA256, dir.as_os_str().as_bytes());
         let key: String = digest.as_ref()[..16]
             .iter()
@@ -163,7 +175,7 @@ fn wait_stopped(dir: &Path) -> Result<()> {
     }
 }
 
-pub fn ensure_running() -> Result<()> {
+pub fn ensure_running() -> Result<bool> {
     let dir = crate::directory();
     fs::DirBuilder::new()
         .recursive(true)
@@ -171,7 +183,7 @@ pub fn ensure_running() -> Result<()> {
         .create(&dir)?;
     let service = Service::lock(&dir)?;
     if online(&dir)? {
-        return Ok(());
+        return Ok(false);
     }
     if service.loaded()? {
         service.unload()?;
@@ -181,7 +193,7 @@ pub fn ensure_running() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         if online(&dir)? {
-            return Ok(());
+            return Ok(true);
         }
         thread::sleep(Duration::from_millis(40));
     }
@@ -189,16 +201,20 @@ pub fn ensure_running() -> Result<()> {
     bail!("Gateway did not start for {}", dir.display())
 }
 
-pub fn stop() -> Result<()> {
+pub fn stop() -> Result<bool> {
     let dir = crate::directory();
     if !dir.try_exists()? {
-        return Ok(());
+        return Ok(false);
     }
     let service = Service::lock(&dir)?;
     if service.loaded()? {
         service.unload()?;
     } else if online(&dir)? {
         crate::gateway::management::execute(&dir, crate::gateway::management::Request::Shutdown)?;
+    } else {
+        wait_stopped(&dir)?;
+        return Ok(false);
     }
-    wait_stopped(&dir)
+    wait_stopped(&dir)?;
+    Ok(true)
 }

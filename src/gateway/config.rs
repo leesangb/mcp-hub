@@ -173,7 +173,7 @@ pub fn validate(name: &str, e: &V) -> Result<()> {
             | "idpClientId"
             | "idpClientSecretEnv"
             | "idTokenEnv" => ensure!(v.is_string(), "Expected string for {k}"),
-            _ => bail!("Unsupported server setting {k}"),
+            _ => bail!("Unsupported key in server configuration"),
         }
     }
     for label in obj(&e["toolNames"]).values().filter_map(V::as_str) {
@@ -316,6 +316,9 @@ pub fn validate(name: &str, e: &V) -> Result<()> {
 }
 pub fn load(dir: &Path) -> Result<V> {
     let path = dir.join("config.json");
+    read_profile(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+fn read_profile(path: &Path) -> Result<V> {
     let cfg = jsonc::parse(&fs::read_to_string(path)?)?;
     for (name, e) in cfg["mcpServers"]
         .as_object()
@@ -503,7 +506,7 @@ pub(super) fn import_entry(path: &Path, client: &str, name: &str, raw: &V) -> Re
     validate(name, &e)?;
     Ok(e)
 }
-pub fn discover_file(selected: Option<&Path>) -> (Vec<V>, Vec<String>) {
+pub fn discover_file(selected: Option<&Path>) -> Result<(Vec<V>, Vec<String>)> {
     let home = super::super::home();
     let files: Vec<(&str, PathBuf)> = if let Some(p) = selected {
         vec![("Selected file", p.into())]
@@ -532,6 +535,9 @@ pub fn discover_file(selected: Option<&Path>) -> (Vec<V>, Vec<String>) {
     for (label, path) in files {
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
+            Err(e) if selected.is_some() => {
+                return Err(e).with_context(|| format!("Could not read {}", path.display()));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 warnings.push(format!("Could not read {label}"));
@@ -540,63 +546,86 @@ pub fn discover_file(selected: Option<&Path>) -> (Vec<V>, Vec<String>) {
         };
         let client = clients::identify(&path);
         let doc = clients::parse(&raw, path.extension().is_some_and(|e| e == "toml"));
-        let Ok(doc) = doc else {
-            warnings.push(format!("Could not read {label}"));
+        let doc = match doc {
+            Ok(doc) => doc,
+            Err(e) if selected.is_some() => bail!("{}: {e}", path.display()),
+            Err(_) => {
+                warnings.push(format!("Could not read {label}"));
+                continue;
+            }
+        };
+        match candidates_from_document(&path, label, client, &doc) {
+            Ok((mut rows, mut notes)) => {
+                out.append(&mut rows);
+                warnings.append(&mut notes);
+            }
+            Err(e) if selected.is_some() => bail!("{}: {e}", path.display()),
+            Err(_) => warnings.push(format!("Could not read {label}")),
+        }
+    }
+    Ok((out, warnings))
+}
+
+pub(super) fn candidates_from_document(
+    path: &Path,
+    label: &str,
+    client: Option<&str>,
+    doc: &V,
+) -> Result<(Vec<V>, Vec<String>)> {
+    let mut out = vec![];
+    let mut warnings = vec![];
+    ensure!(doc.is_object(), "Expected a client configuration object");
+    let map = if let Some(client) = client {
+        clients::keys(client, doc)
+            .iter()
+            .try_fold(doc, |v, k| v.get(*k))
+    } else {
+        doc.get("mcpServers")
+            .or(doc.get("mcp_servers"))
+            .or(doc.get("servers"))
+    };
+    ensure!(map.is_none_or(V::is_object), "Expected a server map");
+    let label = client.unwrap_or(label);
+    let mut scopes = vec![(None, map)];
+    if client == Some("Claude Code") {
+        for (project, settings) in obj(&doc["projects"]) {
+            scopes.push((Some(project.as_str()), settings.get("mcpServers")));
+        }
+    }
+    for (project, map) in scopes {
+        let Some(map) = map.and_then(V::as_object) else {
             continue;
         };
-        let map = if let Some(client) = client {
-            clients::keys(client, &doc)
-                .iter()
-                .try_fold(&doc, |v, k| v.get(*k))
-        } else {
-            doc.get("mcpServers")
-                .or(doc.get("mcp_servers"))
-                .or(doc.get("servers"))
-        };
-        let label = client.unwrap_or(label);
-        let mut scopes = vec![(None, map)];
-        if client == Some("Claude Code") {
-            for (project, settings) in obj(&doc["projects"]) {
-                scopes.push((Some(project.as_str()), settings.get("mcpServers")));
-            }
-        }
-        for (project, map) in scopes {
-            let Some(map) = map.and_then(V::as_object) else {
+        let source = project.map_or_else(|| label.to_owned(), |p| format!("{label} · {p}"));
+        for (name, v) in map {
+            let program = v["command"]
+                .as_str()
+                .or_else(|| v["command"].get(0)?.as_str());
+            if program.is_some_and(|p| hub_executable(p, v))
+                || v["enabled"] == false
+                || v["disabled"] == true
+            {
                 continue;
+            }
+            let base = project.map(|p| Path::new(p).join(".mcp.json"));
+            let project_substitution = client == Some("Claude Code")
+                && (project.is_some() || path.ends_with(".mcp.json"))
+                && ["url", "headers"]
+                    .iter()
+                    .any(|key| v[*key].to_string().contains("${"));
+            let entry = if project_substitution {
+                Err(anyhow::anyhow!("Project credential substitution"))
+            } else {
+                import_entry(base.as_deref().unwrap_or(path), label, name, v)
             };
-            let source = project.map_or_else(|| label.to_owned(), |p| format!("{label} · {p}"));
-            for (name, v) in map {
-                let program = v["command"]
-                    .as_str()
-                    .or_else(|| v["command"].get(0)?.as_str());
-                if program.is_some_and(|p| hub_executable(p, v))
-                    || v["enabled"] == false
-                    || v["disabled"] == true
-                {
-                    continue;
-                }
-                let base = project.map(|p| Path::new(p).join(".mcp.json"));
-                let project_substitution = client == Some("Claude Code")
-                    && (project.is_some() || path.ends_with(".mcp.json"))
-                    && ["url", "headers"]
-                        .iter()
-                        .any(|key| v[*key].to_string().contains("${"));
-                let entry = if project_substitution {
-                    Err(anyhow::anyhow!("Project credential substitution"))
-                } else {
-                    import_entry(base.as_deref().unwrap_or(&path), label, name, v)
-                };
-                match entry {
-                    Ok(entry) => out.push(json!({"source":source,"name":name,"entry":entry,
+            match entry {
+                Ok(entry) => out.push(json!({"source":source,"name":name,"entry":entry,
                         "client":client,"path":path,"raw":v,"project":project})),
-                    Err(_) => {
-                        warnings.push(format!("{source} / {name} has an unsupported setting"))
-                    }
-                }
+                Err(_) => warnings.push(format!("{source} / {name} has an unsupported setting")),
             }
         }
     }
-    (out, warnings)
+    Ok((out, warnings))
 }
 
 #[cfg(test)]

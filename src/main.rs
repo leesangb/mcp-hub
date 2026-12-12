@@ -81,9 +81,9 @@ fn login_item(path: &Path, exe: &Path, enable: bool) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let arg = env::args().nth(1);
-    match arg.as_deref() {
+fn launch(args: &[String]) -> Result<()> {
+    let arg = args.first();
+    match arg.map(String::as_str) {
         Some("--stdio") => bridge(),
         Some("--broker" | "--daemon") => tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -91,25 +91,47 @@ fn main() -> Result<()> {
             .build()?
             .block_on(gateway::run(
                 directory(),
-                arg.as_deref() == Some("--daemon"),
+                arg.map(String::as_str) == Some("--daemon"),
             )),
         None => {
-            let invocation = env::args_os().next().unwrap_or_default();
-            match Path::new(&invocation).file_name().and_then(|n| n.to_str()) {
-                Some("mh") => cli::start_gateway(),
-                Some("mcp-tui") => tui::run(),
-                _ => {
-                    ui::run(false);
-                    Ok(())
-                }
-            }
+            ui::run(false);
+            Ok(())
         }
         Some("--background") => {
             ui::run(true);
             Ok(())
         }
-        _ => cli::run(&env::args().skip(1).collect::<Vec<_>>()),
+        _ => unreachable!(),
     }
+}
+
+fn main() -> std::process::ExitCode {
+    use std::process::ExitCode;
+    let mut argv = env::args_os();
+    let invocation = argv.next().unwrap_or_default();
+    let mut args = Vec::new();
+    for arg in argv {
+        let Ok(arg) = arg.into_string() else {
+            eprintln!("Command arguments must be UTF-8");
+            return ExitCode::from(2);
+        };
+        args.push(arg);
+    }
+    let name = Path::new(&invocation).file_name().and_then(|s| s.to_str());
+    if args.is_empty() && name == Some("mcp-tui") {
+        args.push("tui".into());
+    }
+    let internal = matches!(args.as_slice(),[a] if matches!(a.as_str(),"--stdio"|"--broker"|"--daemon"|"--background"));
+    if internal || (args.is_empty() && name != Some("mh")) {
+        return match launch(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    cli::run(&args)
 }
 
 #[cfg(test)]
